@@ -939,7 +939,20 @@ async function prepareFoldSurface(canvas) {
   }
 }
 
-function rasterizePageToImage(snapshot, width, canvasHeight, contentOffsetY, scale) {
+// A browser forcing dark colors adjusts the live DOM, but not canvas pixels.
+// Probe the resolved system color on a light surface. A dark OS preference
+// alone doesn't mean that the browser has recolored this light page.
+function browserDarkensPage() {
+  if (matchMedia('(prefers-color-scheme: dark)').matches) return false;
+  const probe = document.createElement('span');
+  probe.style.cssText = 'position:fixed;visibility:hidden;color-scheme:light;color:CanvasText';
+  document.body.append(probe);
+  const dark = getComputedStyle(probe).color === 'rgb(255, 255, 255)';
+  probe.remove();
+  return dark;
+}
+
+function rasterizePageToImage(snapshot, width, canvasHeight, contentOffsetY, scale, forcedDark) {
   return new Promise((resolve, reject) => {
     const svgNS = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(svgNS, 'svg');
@@ -956,6 +969,12 @@ function rasterizePageToImage(snapshot, width, canvasHeight, contentOffsetY, sca
     wrapper.className = 'page-turn-raster-root';
     wrapper.lang = document.documentElement.lang;
     wrapper.style.cssText = `position:relative; width:${width}px; height:${canvasHeight}px; background:var(--paper); overflow:hidden;`;
+    if (forcedDark) {
+      wrapper.style.cssText += `
+        --paper:#26241e; --ink:#ecf0eb; --muted:#959792; --line:rgba(226,230,222,.1);
+        --red:#e39690; --red-soft:#392526; --sage-soft:#2b3830;
+      `;
+    }
     const styleEl = document.createElement('style');
     styleEl.textContent = pageTurnRelevantStyles(snapshot);
     snapshot.style.position = 'absolute';
@@ -1105,21 +1124,17 @@ const pageTurnDprForSize = (width, height) => Math.max(1, Math.min(
   Math.sqrt(PAGE_TURN_PIXEL_BUDGET / Math.max(1, width * height))
 ));
 
-// page-flip's CanvasUI sizes the canvas backing store to the CSS pixel rect
-// (canvas.width = parseInt(computedStyle.width)), not devicePixelRatio — on
-// a high-DPR phone that's a blurry canvas. Re-fix the backing store to the
-// real pixel resolution and rescale the context after every call that goes
-// through CanvasUI.update()/resizeCanvas() internally (load/update/resize),
-// since setting canvas.width/height resets both the pixel buffer and the
-// context's transform matrix.
+// Resize only when the prepared page changes. Browser chrome may resize the
+// viewport during a drag and clearing the stationary canvas would flash.
 function fixPageTurnCanvasDpr(pageFlip) {
   const canvas = pageFlip.getUI().getCanvas();
-  const cssWidth = parseInt(getComputedStyle(canvas).width, 10);
-  const cssHeight = parseInt(getComputedStyle(canvas).height, 10);
+  const { width: cssWidth, height: cssHeight } = pageFlip.getSettings();
   const pageTurnDpr = pageTurnDprForSize(cssWidth, cssHeight);
-  canvas.width = Math.round(cssWidth * pageTurnDpr);
-  canvas.height = Math.round(cssHeight * pageTurnDpr);
-  canvas.getContext('2d').scale(pageTurnDpr, pageTurnDpr);
+  const width = Math.round(cssWidth * pageTurnDpr);
+  const height = Math.round(cssHeight * pageTurnDpr);
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  canvas.getContext('2d').setTransform(pageTurnDpr, 0, 0, pageTurnDpr, 0, 0);
 }
 
 function hidePageTurnSpineShadow(pageFlip) {
@@ -1136,6 +1151,7 @@ function installPageTurnRendering(pageFlip, shadow) {
   const context = renderer.getContext();
   const paint = renderer.drawFrame.bind(renderer);
   let dirty = false;
+  let frame = 0;
   let advance = null;
   function paintNow() {
     dirty = false;
@@ -1150,6 +1166,7 @@ function installPageTurnRendering(pageFlip, shadow) {
     finally { context.restore(); }
   }
   renderer.drawFrame = () => {
+    frame++;
     if (advance && !advance()) advance = null;
     if (!dirty && !renderer.animation) return;
     paintNow();
@@ -1157,6 +1174,7 @@ function installPageTurnRendering(pageFlip, shadow) {
   };
   return {
     paintNow, layers,
+    get frame() { return frame; },
     requestPaint(step = null) {
       advance = step;
       dirty = true;
@@ -1254,20 +1272,12 @@ function createPageTurnEngine(oldRect, viewportTop, turnHeight, startPage, raste
     host.dataset.pageTurnState = state;
     pageTurnEngine?.controller?.onState(state);
   });
-  // loadFromImages() internally schedules a setTimeout(1) "safari fix" that
-  // calls ui.update() -> resizeCanvas(), which would reset the backing store
-  // back to 1x and wipe our DPR fix below if we only fixed it synchronously
-  // here. The library fires 'init' right after that timeout's update() runs,
-  // so repaint the prepared canvas after the resize.
-  pageFlip.on('init', () => {
-    fixPageTurnCanvasDpr(pageFlip);
-    rendering.paintNow();
-  });
   pageFlip.loadFromImages(rasters.map(() => emptyPageURL));
+  // Keep StPageFlip's bounds up to date without its automatic 1x reset.
+  pageFlip.getUI().update = () => pageFlip.getRender().update();
   const rendering = installPageTurnRendering(pageFlip, shadow);
   hidePageTurnSpineShadow(pageFlip);
   installPageTurnPaper(pageFlip, rasters);
-  fixPageTurnCanvasDpr(pageFlip);
   pageFlip.update();
   fixPageTurnCanvasDpr(pageFlip);
   return {
@@ -1302,7 +1312,8 @@ async function buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight, is
   // previous build, so cache hits turn the post-flip rebuild into a single
   // new rasterization instead of three — cheap enough to finish between two
   // quick successive swipes.
-  const signature = `${Math.round(pageWidth)}x${Math.round(turnHeight)}@${Math.round(contentOffsetY)}`;
+  const forcedDark = browserDarkensPage();
+  const signature = `${Math.round(pageWidth)}x${Math.round(turnHeight)}@${Math.round(contentOffsetY)}:${forcedDark}`;
   if (pageTurnImageCache.signature !== signature || pageTurnImageCache.epoch !== pageTurnContentEpoch) {
     pageTurnImageCache.signature = signature;
     pageTurnImageCache.epoch = pageTurnContentEpoch;
@@ -1311,6 +1322,8 @@ async function buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight, is
   // Bound the decoded cache to about 48 MiB or one three-page spread.
   const pixels = pageWidth * turnHeight * pageTurnDpr ** 2;
   const maxPages = Math.max(3, Math.min(6, Math.floor(12_000_000 / pixels)));
+  // Evict only after collecting all neighbours. On a backward turn the
+  // first cache miss otherwise evicts the very next page we need.
   const rasters = [];
   for (const item of dates) {
     const key = dateKey(item);
@@ -1327,14 +1340,13 @@ async function buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight, is
       if (isStale()) return null;
       const snapshot = key === dateKey(date) ? clonePageSnapshot(oldPage, key) : pageSnapshotForDate(item);
       preparePageTurnSnapshot(snapshot, pageWidth);
-      raster = await rasterizePageToImage(snapshot, pageWidth, turnHeight, contentOffsetY, pageTurnDpr);
+      raster = await rasterizePageToImage(snapshot, pageWidth, turnHeight, contentOffsetY, pageTurnDpr, forcedDark);
     }
     pageTurnImageCache.rasters.set(key, raster);
-    while (pageTurnImageCache.rasters.size > maxPages) {
-      const oldest = pageTurnImageCache.rasters.keys().next().value;
-      pageTurnImageCache.rasters.delete(oldest);
-    }
     rasters.push(raster);
+  }
+  while (pageTurnImageCache.rasters.size > maxPages) {
+    pageTurnImageCache.rasters.delete(pageTurnImageCache.rasters.keys().next().value);
   }
   return {
     dates,
@@ -1381,6 +1393,7 @@ async function preparePageTurnEngine(date = selectedDate) {
     }
     applyPreparedPageTurnImages(built, oldRect, viewportTop, turnHeight, contentOffsetY, date);
     pageTurnEngine.rendering.paintNow();
+    pageTurnEngine.rendering.layers.prepare(built.rasters);
     pageTurnDirty = false;
     if (pendingProgrammaticTurn) requestAnimationFrame(resumePendingProgrammaticTurn);
     return pageTurnEngine;
@@ -1483,19 +1496,7 @@ function getPreparedPageTurnEngine() {
     pageTurnDirty = true;
   }
   if (!pageTurnEngine || pageTurnDirty || pageTurnEngine.preparedDate !== dateKey(selectedDate)) {
-    // Rasterizing pages is inherently async (awaits Image decode), so it
-    // can't be forced synchronous here the way the old DOM-clone snapshot
-    // pipeline could. Kick off a rebuild in the background and return null;
-    // callers already fall back to an un-animated date change when no
-    // engine is available, so this one interaction just skips the flip
-    // visual instead of blocking on it — the engine will be ready by the
-    // next turn. setTimeout (not a bare async call) matters here: calling
-    // an async function still runs its synchronous prefix inline before
-    // its first await, and buildPageTurnImages()'s SVG serialization +
-    // base64 encoding is real synchronous CPU work — without the
-    // setTimeout it ran inline on this gesture-start call stack anyway,
-    // defeating the whole point of not awaiting it.
-    window.setTimeout(() => preparePageTurnEngine(selectedDate).catch(() => {}), 0);
+    if (!pageTurnPrepareActive) schedulePageTurnPrewarm(0);
     return null;
   }
   return pageTurnEngine;
@@ -1568,6 +1569,7 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
   let displayed = 0;
   let remaining = 0;
   let lastDelta = 0;
+  let lastMoveFrame = engine.rendering.frame;
   const moveSheet = fraction => {
     // The touch height selects a corner, not its initial displacement.
     // Ease the curl in from the edge and flatten the page near the end.
@@ -1602,10 +1604,12 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
     // Interpolate small steps only, never predict beyond the most recent
     // finger position or buffer a reversal, a flick or a button animation.
     const smallStep = delta * lastDelta > 0 && Math.abs(target - displayed) * engine.width < 18;
-    // Keep one refresh of overlap to absorb jitter in the next event.
-    remaining = smallStep && interval > 0
-      ? Math.min(5, 1 + Math.round(interval / displayMotionProfile.frameMs))
-      : 1;
+    // Count real refreshes too. After a busy frame the browser may deliver
+    // several callbacks close together, making elapsed time alone misleading.
+    const frame = engine.rendering.frame;
+    const gap = Math.max(frame - lastMoveFrame, Math.round(interval / displayMotionProfile.frameMs));
+    lastMoveFrame = frame;
+    remaining = smallStep && interval > 0 && gap > 1 ? Math.min(5, 1 + gap) : 1;
     if (remaining > 1) engine.rendering.requestPaint(advanceDrag);
     else {
       moveSheet(target);
@@ -1634,9 +1638,9 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
       const duration = displayMotionProfile.programmaticDuration;
       const tick = now => {
         if (settled) return;
-        const elapsed = Math.min(1, (now - startedAt) / duration);
+        const elapsed = Math.min(1, Math.max(0, now - startedAt) / duration);
         const eased = 1 - Math.pow(1 - elapsed, 3);
-        setProgress(eased * .82);
+        setProgress(eased);
         if (elapsed < 1) programmaticFrame = requestAnimationFrame(tick);
         else engine.pageFlip.userStop(lastPoint, false);
       };
@@ -1668,6 +1672,7 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
     }
   };
   engine.host.dataset.pageTurn = direction > 0 ? 'next' : 'prev';
+  engine.rendering.layers.activate();
   engine.host.style.visibility = 'visible';
   document.body.classList.add('page-turn-active');
   engine.controller = controller;

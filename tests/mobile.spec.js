@@ -988,3 +988,105 @@ test('slow drags move the corner between sparse touch events without a jump or o
   await expect(page.locator('.page-turn-host')).toBeHidden();
   await expect(page.locator('.date-heading strong')).toHaveText('07 / 13');
 });
+
+test.describe('slow high-DPR page turns', () => {
+  test.use({ deviceScaleFactor: 3.5 });
+
+  test('tracks small movements and reversals without repainting the canvases', async ({ page }) => {
+    await page.waitForFunction(() => window.__study.isPageTurnReady());
+    const result = await page.evaluate(async () => {
+      const engine = window.__study.getPageTurnEngine();
+      const wrapper = engine.pageFlip.getUI().getWrapper().getRootNode();
+      const target = document.querySelector('#app');
+      const send = (type, x) => {
+        const touch = new Touch({ identifier: 7, target, clientX: x, clientY: 300 });
+        const touches = type === 'touchend' ? [] : [touch];
+        target.dispatchEvent(new TouchEvent(type, {
+          bubbles: true, cancelable: true, touches, targetTouches: touches, changedTouches: [touch]
+        }));
+      };
+      const frame = () => new Promise(requestAnimationFrame);
+      send('touchstart', 350);
+      send('touchmove', 330);
+      await frame();
+      const paper = wrapper.querySelector('.fold');
+      const mask = wrapper.querySelector('.reveal');
+      const stationary = engine.pageFlip.getUI().getCanvas();
+      const dimensions = [stationary.width, stationary.height];
+      const poses = [];
+      const draw = CanvasRenderingContext2D.prototype.drawImage;
+      let draws = 0;
+      CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+        draws++;
+        return draw.apply(this, args);
+      };
+      try {
+        // Move a few CSS pixels per frame, pause, then retrace the same path.
+        const path = Array.from({ length: 32 }, (_, index) => 326 - 4 * index);
+        const sample = async x => {
+          send('touchmove', x);
+          // A delayed sample may be interpolated over several refreshes.
+          // Allow the controller to reach the exact point before comparing.
+          for (let i = 0; i < 5; i++) await frame();
+          return [paper.style.transform, mask.style.clipPath];
+        };
+        for (const x of path) poses.push(await sample(x));
+        const held = paper.style.transform;
+        window.dispatchEvent(new Event('resize'));
+        for (let i = 0; i < 6; i++) await frame();
+        const stable = paper.style.transform === held &&
+          stationary.width === dimensions[0] && stationary.height === dimensions[1];
+        const reverse = [];
+        for (const x of path.reverse()) reverse.push(await sample(x));
+        send('touchend', path.at(-1));
+        return {
+          draws, stable,
+          positions: new Set(poses.map(([transform]) => transform)).size,
+          creases: new Set(poses.map(([, clip]) => clip)).size,
+          retraced: JSON.stringify(poses.reverse()) === JSON.stringify(reverse)
+        };
+      } finally {
+        CanvasRenderingContext2D.prototype.drawImage = draw;
+      }
+    });
+    expect(result).toEqual({ draws: 0, stable: true, positions: 32, creases: 32, retraced: true });
+    await expect(page.locator('.page-turn-host')).toBeHidden();
+    await expect(page.locator('.date-heading strong')).toHaveText('07 / 13');
+  });
+
+  test('keeps the paper dark when the browser forces dark mode', async ({ page }) => {
+    const client = await page.context().newCDPSession(page);
+    await client.send('Emulation.setAutoDarkModeOverride', { enabled: true });
+    await page.reload();
+    await page.waitForFunction(() => window.__study.isPageTurnReady());
+    const paper = await page.evaluate(() => {
+      const pages = window.__study.getPageTurnEngine().pageFlip.getPageCollection().getPages();
+      const context = document.createElement('canvas').getContext('2d');
+      return pages.map(({ image }) => {
+        context.drawImage(image, 0, 0);
+        return [...context.getImageData(5, 5, 1, 1).data];
+      });
+    });
+    for (const [red, green, blue, alpha] of paper) {
+      expect(Math.max(red, green, blue)).toBeLessThan(65);
+      expect(alpha).toBe(255);
+    }
+  });
+
+  test('returns to the same date after cancelling a backward drag', async ({ page }) => {
+    await page.locator('[data-action="next-day"]').click();
+    await expect(page.locator('.date-heading strong')).toHaveText('07 / 14');
+    await page.waitForFunction(() => window.__study.isPageTurnReady());
+    const client = await page.context().newCDPSession(page);
+    const move = (type, x) => client.send('Input.dispatchTouchEvent', {
+      type, touchPoints: x == null ? [] : [{ x, y: 510 }]
+    });
+    await move('touchStart', 40);
+    await move('touchMove', 125);
+    await expect(page.locator('.page-turn-host')).toBeVisible();
+    await move('touchMove', 75);
+    await move('touchCancel');
+    await expect(page.locator('.page-turn-host')).toBeHidden();
+    await expect(page.locator('.date-heading strong')).toHaveText('07 / 14');
+  });
+});

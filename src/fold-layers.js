@@ -5,7 +5,7 @@ export function createFoldLayers(root, pageFlip) {
   const renderer = pageFlip.getRender();
   const style = document.createElement('style');
   style.textContent = `
-    .fold, .reveal, .edge, .fold canvas, .reveal canvas {
+    .fold, .reveal, .edge, .fold canvas, .reveal canvas, .staging canvas {
       position: absolute;
       left: 0;
       top: 0;
@@ -34,6 +34,7 @@ export function createFoldLayers(root, pageFlip) {
     parent.append(node);
     return node;
   }
+  const staging = layer(root, 'staging');
   const sheet = layer(root, 'fold');
   const inner = layer(sheet, 'edge');
   const reveal = layer(root, 'reveal');
@@ -41,6 +42,22 @@ export function createFoldLayers(root, pageFlip) {
   let face, next, extent, forward;
   const translate = (x, y) => `translate3d(${x}px,${y}px,0)`;
   const rotate = angle => `rotate(${angle}rad)`;
+
+  // Chromium defers texture uploads on invisible canvases. Stage each
+  // bitmap behind the opaque app, including the previous day for reversals.
+  function prepare(rasters) {
+    root.host.style.zIndex = '-1';
+    pageFlip.getUI().getWrapper().style.visibility = 'visible';
+    staging.style.visibility = 'visible';
+    staging.replaceChildren(...rasters);
+  }
+
+  function activate() {
+    staging.replaceChildren();
+    staging.style.visibility = '';
+    pageFlip.getUI().getWrapper().style.visibility = '';
+    root.host.style.zIndex = '30';
+  }
 
   function hide() {
     sheet.hidden = reveal.hidden = true;
@@ -65,15 +82,9 @@ export function createFoldLayers(root, pageFlip) {
       inner.style.transform = 'scaleX(.7)';
       return;
     }
-    // A rotated overflow rectangle acts as a half-plane on the far side
-    // of the crease. The inverse transform keeps the next page stationary.
     extent = Math.ceil(Math.hypot(pageWidth, height)) + 2;
-    reveal.style.width = extent + 'px';
-    reveal.style.height = extent * 2 + 'px';
-    inner.style.height = reveal.style.height;
+    inner.style.height = outer.style.height = 2 * extent + 'px';
     next = pages.getPage(index + 1).image;
-    next.style.width = pageWidth + 'px';
-    next.style.height = height + 'px';
     reveal.prepend(next);
   }
 
@@ -97,14 +108,22 @@ export function createFoldLayers(root, pageFlip) {
     // The crease bisects the fixed corner and its reflection. The folded
     // paper rotates twice as far as the crease itself.
     const crease = translate(x, y) + rotate(angle / 2) + translate(0, -extent);
-    reveal.style.transform = crease;
+    // Clip in viewport coordinates so the text underneath never rotates
+    // through an intermediate texture or shifts by a fraction of a pixel.
+    const dx = extent * Math.cos(angle / 2);
+    const dy = extent * Math.sin(angle / 2);
+    const point = (u, v) => `${x + u}px ${y + v}px`;
+    const corners = [
+      point(dy, -dx), point(-dy, dx),
+      point(dx - dy, dx + dy), point(dx + dy, dy - dx)
+    ];
+    reveal.style.clipPath = `polygon(${corners.join(',')})`;
     if (reveal.hidden) reveal.hidden = false;
-    next.style.transform = translate(0, extent) + rotate(-angle / 2) + translate(-x, -y);
     const progress = calc.getFlippingProgress() / 100;
     const spread = pageWidth * .75 * progress / 64;
-    outer.style.transform = `scaleX(${spread})`;
+    outer.style.transform = crease + `scaleX(${spread})`;
     inner.style.transform = rotate(-angle) + translate(-p.x, -p.y) + crease + `scaleX(${-.75 * spread})`;
     outer.style.opacity = inner.style.opacity = 1 - progress;
   }
-  return { begin, update, hide };
+  return { prepare, activate, begin, update, hide };
 }
