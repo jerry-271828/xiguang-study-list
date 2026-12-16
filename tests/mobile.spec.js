@@ -756,6 +756,71 @@ test('claims horizontal swipes before browser navigation but preserves vertical 
   expect(result.bodyOverscrollX).toBe('none');
 });
 
+test('claims the first horizontal move over a task, including during an ongoing turn', async ({ page }) => {
+  await page.waitForFunction(() => window.__study.isPageTurnReady());
+  const result = await page.evaluate(() => {
+    const target = document.querySelector('.task-content');
+    // Emulate an embedded control that consumes the bubbling event.
+    target.addEventListener('touchmove', event => event.stopPropagation(), { once: true });
+    const send = (type, x, y = 360, element = target) => {
+      const touch = new Touch({ identifier: 1, target: element, clientX: x, clientY: y });
+      const touches = type === 'touchstart' || type === 'touchmove' ? [touch] : [];
+      const event = new TouchEvent(type, { bubbles: true, cancelable: true, touches, targetTouches: touches, changedTouches: [touch] });
+      element.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    const start = send('touchstart', 195);
+    const left = send('touchmove', 192, 361);
+    const tinyMoveStartedTurn = !!window.__study.getPageTurnEngine().controller;
+    send('touchcancel', 192);
+    send('touchstart', 195);
+    const right = send('touchmove', 198, 361);
+    send('touchcancel', 198);
+
+    send('touchstart', 195);
+    const vertical = send('touchmove', 196, 364);
+    send('touchmove', 196, 390);
+    const verticalDrift = send('touchmove', 240, 391);
+    send('touchcancel', 240);
+    const input = document.querySelector('.line-input');
+    send('touchstart', 190, 410, input);
+    const editing = send('touchmove', 130, 412, input);
+    send('touchcancel', 130, 412, input);
+
+    document.querySelector('[data-action="next-day"]').click();
+    const surface = document.elementFromPoint(190, 360);
+    send('touchstart', 190, 360, surface);
+    const busy = send('touchmove', 220, 360, surface);
+    send('touchend', 315, 360, surface);
+    return { start, left, right, tinyMoveStartedTurn, vertical, verticalDrift, editing, busy, surface: surface.id };
+  });
+  expect(result).toEqual({ start: false, left: true, right: true, tinyMoveStartedTurn: false,
+    vertical: false, verticalDrift: false, editing: false, busy: true, surface: 'app' });
+  await expect(page.locator('.date-heading strong')).toHaveText('07 / 14');
+  await expect(page.locator('.page-turn-host')).toBeHidden();
+});
+
+test('swipes from the middle flip days and vertical drags still scroll', async ({ page, context }) => {
+  const client = await context.newCDPSession(page);
+  const swipe = async (dx, dy) => {
+    await page.waitForFunction(() => window.__study.isPageTurnReady() && !document.body.classList.contains('page-turn-active'));
+    for (let n = 0; n <= 8; n++) {
+      await client.send('Input.dispatchTouchEvent', {
+        type: n ? 'touchMove' : 'touchStart',
+        touchPoints: [{ x: 195 + dx * n / 8, y: 360 + dy * n / 8 }]
+      });
+    }
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  };
+  await swipe(-178, 4);
+  await expect(page.locator('.date-heading strong')).toHaveText('07 / 14');
+  await swipe(178, 4);
+  await expect(page.locator('.date-heading strong')).toHaveText('07 / 13');
+  await swipe(3, -185);
+  await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(40);
+  await expect(page.locator('.date-heading strong')).toHaveText('07 / 13');
+});
+
 test('removes the unsolicited start shortcut but keeps weekly-summary return', async ({ page }) => {
   await expect(page.getByRole('button', { name: '回到起点' })).toHaveCount(0);
 

@@ -1759,20 +1759,20 @@ app.addEventListener('input', event => {
 
 let gesture = null;
 const SWIPE_AXIS_THRESHOLD = 8;
+const swipeListenerOptions = { capture: true, passive: false };
 function isInputTarget(target) { return Boolean(target.closest('input, textarea, [contenteditable]')); }
 app.addEventListener('touchstart', event => {
   if (event.touches.length === 2) {
+    gesture?.turn?.settle(false);
     const [first, second] = event.touches;
     gesture = { pinch: true, startDistance: Math.hypot(first.clientX - second.clientX, first.clientY - second.clientY) };
-    event.preventDefault();
+    if (event.cancelable) event.preventDefault();
   } else if (event.touches.length === 1 && !isInputTarget(event.target)) {
-    if (activePageTurn) {
-      gesture = null;
-      return;
-    }
     const touch = event.touches[0];
     gesture = {
       pinch: false,
+      // Still claim a second swipe during a turn, but don't start a competing flip.
+      busy: Boolean(activePageTurn || pendingProgrammaticTurn),
       x: touch.clientX,
       y: touch.clientY,
       lastX: touch.clientX,
@@ -1782,43 +1782,47 @@ app.addEventListener('touchstart', event => {
       turn: null
     };
   }
-}, { passive: false });
+}, swipeListenerOptions);
 
 app.addEventListener('touchmove', event => {
   if (gesture?.pinch && event.touches.length === 2) {
     const [first, second] = event.touches;
     gesture.lastDistance = Math.hypot(first.clientX - second.clientX, first.clientY - second.clientY);
-    event.preventDefault();
+    if (event.cancelable) event.preventDefault();
   } else if (gesture && !gesture.pinch && event.touches.length === 1) {
     const touch = event.touches[0];
     const deltaX = touch.clientX - gesture.x;
     const deltaY = touch.clientY - gesture.y;
+    const horizontal = Math.abs(deltaX) > Math.abs(deltaY);
+    // Some mobile browsers only let us cancel the first move. Claim the
+    // horizontal motion immediately, but keep the dead zone for axis lock.
+    if (!gesture.axis && Math.max(Math.abs(deltaX), Math.abs(deltaY)) >= SWIPE_AXIS_THRESHOLD) {
+      gesture.axis = horizontal ? 'horizontal' : 'vertical';
+    }
+    if (gesture.axis === 'vertical' || (!gesture.axis && !horizontal)) return;
+    if (event.cancelable) event.preventDefault();
+    if (gesture.busy || currentView !== 'day' || menuOpen) return;
+
     const now = performance.now();
     const elapsed = Math.max(1, now - gesture.lastAt);
     const instantVelocity = (touch.clientX - gesture.lastX) / elapsed;
     gesture.velocityX = gesture.velocityX * .58 + instantVelocity * .42;
     gesture.lastX = touch.clientX;
     gesture.lastAt = now;
-    if (!gesture.axis && Math.max(Math.abs(deltaX), Math.abs(deltaY)) >= SWIPE_AXIS_THRESHOLD) {
-      gesture.axis = Math.abs(deltaX) > Math.abs(deltaY) ? 'horizontal' : 'vertical';
+    if (!gesture.turn && Math.abs(deltaX) > 12) {
+      gesture.turn = beginGesturePageTurn(deltaX < 0 ? 1 : -1, gesture.y);
     }
-    if (gesture.axis === 'horizontal') {
-      event.preventDefault();
-      if (currentView !== 'day') return;
-      if (!gesture.turn && Math.abs(deltaX) > 12) {
-        gesture.turn = beginGesturePageTurn(deltaX < 0 ? 1 : -1, gesture.y);
-      }
-      if (gesture.turn) {
-        const travel = gesture.turn.direction > 0 ? -deltaX : deltaX;
-        const turnDistance = Math.min(innerWidth, 780) * .86;
-        gesture.turn.setProgress(travel / turnDistance);
-      }
+    if (gesture.turn) {
+      const travel = gesture.turn.direction > 0 ? -deltaX : deltaX;
+      const turnDistance = Math.min(innerWidth, 780) * .86;
+      gesture.turn.setProgress(travel / turnDistance);
     }
   }
-}, { passive: false });
+}, swipeListenerOptions);
 
 app.addEventListener('touchend', event => {
   if (!gesture) return;
+  if (gesture.axis === 'horizontal' && event.cancelable) event.preventDefault();
   if (gesture.pinch && event.touches.length < 2) {
     const ratio = (gesture.lastDistance || gesture.startDistance) / gesture.startDistance;
     if (ratio < .78) changeView(currentView === 'day' ? 'week' : currentView === 'week' ? 'month' : 'month');
@@ -1834,19 +1838,22 @@ app.addEventListener('touchend', event => {
       else if (activePageTurn === turn) turn.settle(commit);
     });
     settleAfterPaint();
-  } else if (!gesture.pinch && currentView === 'day') {
+  } else if (!gesture.pinch && !gesture.busy && gesture.axis !== 'vertical' && currentView === 'day' && !menuOpen) {
     const touch = event.changedTouches[0];
     const deltaX = touch.clientX - gesture.x;
     const deltaY = touch.clientY - gesture.y;
-    if (Math.abs(deltaX) > 65 && Math.abs(deltaX) > Math.abs(deltaY) * 1.3) switchDay(deltaX < 0 ? 1 : -1);
+    if (Math.abs(deltaX) > 65 && Math.abs(deltaX) > Math.abs(deltaY) * 1.3) {
+      if (event.cancelable) event.preventDefault();
+      switchDay(deltaX < 0 ? 1 : -1);
+    }
   }
   gesture = null;
-}, { passive: true });
+}, swipeListenerOptions);
 
 app.addEventListener('touchcancel', () => {
   gesture?.turn?.settle(false);
   gesture = null;
-});
+}, { capture: true });
 
 window.addEventListener('keydown', event => {
   if (currentView !== 'day' || menuOpen || isInputTarget(event.target)) return;
