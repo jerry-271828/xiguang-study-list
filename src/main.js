@@ -165,9 +165,13 @@ function nextWeekday(after, weekday) {
 window.__study = { data, allDates, computeStats };
 
 const app = document.querySelector('#app');
-const swipeViewport = document.querySelector('.swipe-viewport');
-const supportsSwipeTrack = navigator.maxTouchPoints > 0 &&
-  CSS.supports('position', 'sticky') && CSS.supports('scroll-snap-type', 'x mandatory');
+const supportsSwipeTrack = navigator.maxTouchPoints > 0 && CSS.supports('position', 'sticky');
+function centerSwipeTrack() {
+  if (!supportsSwipeTrack || currentView !== 'day' || gesture) return;
+  const center = document.documentElement.clientWidth;
+  if (Math.abs(scrollX - center) > .5) window.scrollTo({ left: center, behavior: 'instant' });
+}
+
 let selectedDate = new Date(START);
 let currentView = 'day';
 let previousView = 'day';
@@ -624,9 +628,10 @@ function render() {
     : currentView === 'favorites' ? favoritesView()
     : currentView === 'wheel' ? wheelView()
     : dayView();
-  swipeViewport.classList.toggle('is-paging', supportsSwipeTrack && currentView === 'day');
+  document.documentElement.classList.toggle('is-paging', supportsSwipeTrack && currentView === 'day');
   app.innerHTML = `${content}${toolbar()}<div id="toast" class="toast"></div>`;
   pageMotion = '';
+  centerSwipeTrack();
   autoGrowTextareas();
   invalidatePageTurnEngine();
 }
@@ -823,11 +828,10 @@ let pageTurnPrepareQueued = false;
 let pageTurnContentEpoch = 0;
 let pendingProgrammaticTurn = null;
 let pendingProgrammaticTurnTimer = 0;
-const pageTurnImageCache = { signature: '', epoch: -1, hrefs: new Map() };
+const pageTurnImageCache = { signature: '', epoch: -1, rasters: new Map() };
 const displayMotionProfile = {
   refreshRate: 60,
   frameMs: 1000 / 60,
-  releaseFrames: 2,
   programmaticDuration: 360,
   flippingTime: 470
 };
@@ -841,7 +845,6 @@ function motionProfileForFrameTime(frameMs) {
   return {
     refreshRate,
     frameMs: normalizedFrameMs,
-    releaseFrames: refreshRate >= 100 ? 1 : 2,
     programmaticDuration: Math.max(190, Math.min(360, normalizedFrameMs * 22)),
     flippingTime: Math.max(240, Math.min(470, normalizedFrameMs * 28))
   };
@@ -955,7 +958,7 @@ function rasterizePageToImage(snapshot, width, canvasHeight, contentOffsetY, sca
       const ctx = canvas.getContext('2d');
       ctx.scale(scale, scale);
       ctx.drawImage(img, 0, 0, width, canvasHeight);
-      resolve(canvas.toDataURL('image/png'));
+      resolve(canvas);
     };
     img.onerror = () => reject(new Error('page-turn rasterization failed'));
     img.src = dataUrl;
@@ -1105,7 +1108,32 @@ function hidePageTurnSpineShadow(pageFlip) {
   render.pageTurnSpineShadowHidden = true;
 }
 
-function installPageTurnPaper(pageFlip) {
+// StPageFlip ticks even while hidden. Keep its animation clock running but
+// paint only changed folds, and isolate the portrait clip it adds each frame.
+function installPageTurnRendering(pageFlip) {
+  const renderer = pageFlip.getRender();
+  const context = renderer.getContext();
+  const paint = renderer.drawFrame.bind(renderer);
+  let dirty = false;
+  function paintNow() {
+    dirty = false;
+    context.save();
+    try { paint(); }
+    finally { context.restore(); }
+  }
+  renderer.drawFrame = () => {
+    if (!dirty && !renderer.animation) return;
+    paintNow();
+    dirty = Boolean(renderer.animation); // one final frame after onAnimateEnd
+  };
+  return { paintNow, requestPaint() { dirty = true; } };
+}
+
+// StPageFlip creates one ImagePage per URL. Give it a tiny local placeholder,
+// then install the ready canvas as its drawImage source before the first
+// paint. No full-page GPU readback, PNG compression or second image decode.
+const emptyPageURL = 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
+function installPageTurnPaper(pageFlip, rasters) {
   const context = pageFlip.getRender().getContext();
   const paperColor = getComputedStyle(document.documentElement).getPropertyValue('--paper').trim();
   // StPageFlip normally paints a white rectangle behind every fold.
@@ -1113,7 +1141,10 @@ function installPageTurnPaper(pageFlip) {
     context.fillStyle = paperColor;
     context.fillRect(0, 0, context.canvas.width, context.canvas.height);
   };
-  pageFlip.getPageCollection().getPages().forEach(page => {
+  pageFlip.getPageCollection().getPages().forEach((page, index) => {
+    page.image.onload = null;
+    page.image = rasters[index];
+    page.isLoad = true;
     const drawFront = page.draw.bind(page);
     page.pageTurnBacksideActive = false;
     page.pageTurnBacksideStyle = { mirrored: true, opacity: .24, paperColor };
@@ -1123,9 +1154,9 @@ function installPageTurnPaper(pageFlip) {
         drawFront(...args);
         return;
       }
-      const drawImage = context.drawImage.bind(context);
+      const drawImage = context.drawImage;
       context.drawImage = (image, x, y, width, height) => {
-        if (image !== page.image) return drawImage(image, x, y, width, height);
+        if (image !== page.image) return drawImage.call(context, image, x, y, width, height);
         page.pageTurnBacksideDrawCount++;
         context.save();
         context.fillStyle = paperColor;
@@ -1140,7 +1171,7 @@ function installPageTurnPaper(pageFlip) {
         context.globalAlpha = .24;
         context.translate(x + width, y);
         context.scale(-1, 1);
-        drawImage(image, 0, 0, width, height);
+        drawImage.call(context, image, 0, 0, width, height);
         context.restore();
       };
       try { drawFront(...args); }
@@ -1161,7 +1192,7 @@ function showPageTurnBackside(engine) {
   page.pageTurnBacksideActive = true;
 }
 
-function createPageTurnEngine(oldRect, viewportTop, turnHeight, startPage, hrefs) {
+function createPageTurnEngine(oldRect, viewportTop, turnHeight, startPage, rasters) {
   document.querySelector('.page-turn-pending')?.remove();
   const host = document.createElement('div');
   host.className = 'page-turn-host';
@@ -1221,14 +1252,15 @@ function createPageTurnEngine(oldRect, viewportTop, turnHeight, startPage, hrefs
   // calls ui.update() -> resizeCanvas(), which would reset the backing store
   // back to 1x and wipe our DPR fix below if we only fixed it synchronously
   // here. The library fires 'init' right after that timeout's update() runs,
-  // so immediately repaint in case image decoding finished first.
+  // so repaint the prepared canvas after the resize.
   pageFlip.on('init', () => {
     fixPageTurnCanvasDpr(pageFlip);
-    pageFlip.getRender().drawFrame();
+    rendering.paintNow();
   });
-  pageFlip.loadFromImages(hrefs);
+  pageFlip.loadFromImages(rasters.map(() => emptyPageURL));
+  const rendering = installPageTurnRendering(pageFlip);
   hidePageTurnSpineShadow(pageFlip);
-  installPageTurnPaper(pageFlip);
+  installPageTurnPaper(pageFlip, rasters);
   fixPageTurnCanvasDpr(pageFlip);
   pageFlip.update();
   fixPageTurnCanvasDpr(pageFlip);
@@ -1236,6 +1268,7 @@ function createPageTurnEngine(oldRect, viewportTop, turnHeight, startPage, hrefs
     host,
     book,
     pageFlip,
+    rendering,
     width: oldRect.width,
     height: turnHeight,
     controller: null,
@@ -1246,7 +1279,7 @@ function createPageTurnEngine(oldRect, viewportTop, turnHeight, startPage, hrefs
   };
 }
 
-async function buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight) {
+async function buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight, isStale) {
   const dates = [];
   const previous = addDays(date, -1);
   const next = addDays(date, 1);
@@ -1267,14 +1300,17 @@ async function buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight) {
   if (pageTurnImageCache.signature !== signature || pageTurnImageCache.epoch !== pageTurnContentEpoch) {
     pageTurnImageCache.signature = signature;
     pageTurnImageCache.epoch = pageTurnContentEpoch;
-    pageTurnImageCache.hrefs.clear();
+    pageTurnImageCache.rasters.clear();
   }
-  const hrefs = [];
+  // Bound the decoded cache to about 48 MiB or one three-page spread.
+  const pixels = pageWidth * turnHeight * pageTurnDpr ** 2;
+  const maxPages = Math.max(3, Math.min(6, Math.floor(12_000_000 / pixels)));
+  const rasters = [];
   for (const item of dates) {
     const key = dateKey(item);
-    let href = pageTurnImageCache.hrefs.get(key);
-    if (href) {
-      pageTurnImageCache.hrefs.delete(key); // re-insert below: keep Map in recency order
+    let raster = pageTurnImageCache.rasters.get(key);
+    if (raster) {
+      pageTurnImageCache.rasters.delete(key); // re-insert below: keep Map in recency order
     } else {
       // Rasterizing a page is a real chunk of synchronous CPU work (CSS
       // filtering, SVG serialization, base64 encoding) before its async
@@ -1282,21 +1318,23 @@ async function buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight) {
       // so pending input gets handled in between instead of queuing behind
       // the whole batch.
       await new Promise(resolve => window.setTimeout(resolve, 0));
+      if (isStale()) return null;
       const snapshot = key === dateKey(date) ? clonePageSnapshot(oldPage, key) : pageSnapshotForDate(item);
       preparePageTurnSnapshot(snapshot, pageWidth);
-      href = await rasterizePageToImage(snapshot, pageWidth, turnHeight, contentOffsetY, pageTurnDpr);
+      raster = await rasterizePageToImage(snapshot, pageWidth, turnHeight, contentOffsetY, pageTurnDpr);
     }
-    pageTurnImageCache.hrefs.set(key, href);
-    while (pageTurnImageCache.hrefs.size > 8) {
-      pageTurnImageCache.hrefs.delete(pageTurnImageCache.hrefs.keys().next().value);
+    pageTurnImageCache.rasters.set(key, raster);
+    while (pageTurnImageCache.rasters.size > maxPages) {
+      const oldest = pageTurnImageCache.rasters.keys().next().value;
+      pageTurnImageCache.rasters.delete(oldest);
     }
-    hrefs.push(href);
+    rasters.push(raster);
   }
   return {
     dates,
     dateKeys: dates.map(dateKey),
     currentIndex,
-    hrefs
+    rasters
   };
 }
 
@@ -1326,26 +1364,17 @@ async function preparePageTurnEngine(date = selectedDate) {
   pageTurnPrepareActive = true;
   try {
     await document.fonts.ready;
-    const built = await buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight);
+    const built = await buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight, isStale);
     // Rasterization is async (awaits Image decode); if the world moved on
     // while it ran — a turn started, the view changed, the selected date
     // moved, or the page content itself changed — this result is stale.
     // Drop it and let the trailing rerun rebuild from the current state.
-    if (isStale()) {
+    if (!built || isStale()) {
       pageTurnPrepareQueued = true;
       return null;
     }
     applyPreparedPageTurnImages(built, oldRect, viewportTop, turnHeight, contentOffsetY, date);
-    // Until the PNGs load, StPageFlip draws a full white loading page.
-    // Keep the live DOM visible until the first real frame is ready.
-    pageTurnDirty = true;
-    const pages = pageTurnEngine.pageFlip.getPageCollection().getPages();
-    await Promise.all(pages.map(page => page.image.decode()));
-    if (isStale()) {
-      pageTurnPrepareQueued = true;
-      return null;
-    }
-    pageTurnEngine.pageFlip.getRender().drawFrame();
+    pageTurnEngine.rendering.paintNow();
     pageTurnDirty = false;
     if (pendingProgrammaticTurn) requestAnimationFrame(resumePendingProgrammaticTurn);
     return pageTurnEngine;
@@ -1365,7 +1394,7 @@ function applyPreparedPageTurnImages(built, oldRect, viewportTop, turnHeight, co
       viewportTop,
       turnHeight,
       built.currentIndex,
-      built.hrefs
+      built.rasters
     );
   } else {
     const sameSize = Math.abs(pageTurnEngine.width - oldRect.width) <= 1 &&
@@ -1386,8 +1415,8 @@ function applyPreparedPageTurnImages(built, oldRect, viewportTop, turnHeight, co
     pageTurnEngine.host.style.left = `${oldRect.left}px`;
     pageTurnEngine.host.style.top = `${viewportTop}px`;
     pageTurnEngine.pageFlip.getRender().finishAnimation();
-    pageTurnEngine.pageFlip.updateFromImages(built.hrefs);
-    installPageTurnPaper(pageTurnEngine.pageFlip);
+    pageTurnEngine.pageFlip.updateFromImages(built.rasters.map(() => emptyPageURL));
+    installPageTurnPaper(pageTurnEngine.pageFlip, built.rasters);
     pageTurnEngine.pageFlip.turnToPage(built.currentIndex);
     pageTurnEngine.pageFlip.update();
     fixPageTurnCanvasDpr(pageTurnEngine.pageFlip);
@@ -1475,6 +1504,7 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
   let progress = 0;
   let settled = false;
   let liveCommitted = false;
+  let aborted = false;
   let userTouchStarted = false;
   let lastPoint = null;
   let fallbackTimer = 0;
@@ -1487,7 +1517,7 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
   const startPoint = { x: direction > 0 ? engine.width - 2 : 2, y: startY };
 
   const commitLivePage = () => {
-    if (liveCommitted) return;
+    if (liveCommitted || aborted || settled) return;
     selectedDate = new Date(targetDate);
     pageMotion = '';
     render();
@@ -1506,7 +1536,7 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
     if (activePageTurn === controller) activePageTurn = null;
     if (pendingProgrammaticTurn?.direction === direction) clearPendingProgrammaticTurn();
     syncPageTurnNavigation();
-    schedulePageTurnPrewarm(40);
+    if (pageTurnDirty) schedulePageTurnPrewarm(40);
   };
 
   const cleanup = () => {
@@ -1532,11 +1562,6 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
       if (direction > 0) showPageTurnBackside(engine);
       engine.pageFlip.startUserTouch(startPoint);
       engine.pageFlip.userMove({ x: direction > 0 ? engine.width - 10 : 10, y: startY }, true);
-      // userMove clones the flipping sheet with the full-page styles it had at
-      // rest; the library only clips it in its next rAF drawFrame. Draw now so
-      // the unclipped clone can never reach the screen — on high-DPR phones
-      // that stray frame otherwise paints as a full-screen mirrored flash.
-      try { engine.pageFlip.getRender().drawFrame(); } catch {}
       engine.host.dataset.pageTurnFace = direction > 0 ? 'back' : 'front';
       userTouchStarted = true;
     }
@@ -1545,6 +1570,7 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
       y: startY
     };
     engine.pageFlip.userMove(lastPoint, true);
+    engine.rendering.requestPaint();
     engine.host.dataset.pageTurnProgress = progress.toFixed(3);
   };
 
@@ -1561,6 +1587,7 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
       else if (state === 'read' && observedActiveState) cleanup();
     },
     startProgrammatic() {
+      if (settled) return;
       fallbackTimer = window.setTimeout(() => { commitLivePage(); cleanup(); }, 1200);
       const startedAt = performance.now();
       const duration = displayMotionProfile.programmaticDuration;
@@ -1576,9 +1603,26 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
     },
     settle(commit) {
       if (!userTouchStarted) return cleanup();
-      setProgress(commit ? Math.max(progress, .54) : Math.min(progress, .42));
-      engine.pageFlip.userStop(lastPoint, false);
+      // stopMove() chooses by position only. Use the same animation with
+      // our velocity-based destination, starting exactly at the held fold.
+      const flip = engine.pageFlip.getFlipController();
+      const calc = flip.getCalculation();
+      engine.pageFlip.userStop(lastPoint, true);
+      if (!calc) return cleanup();
+      const rect = engine.pageFlip.getRender().getRect();
+      const x = commit ? -rect.pageWidth : rect.pageWidth;
+      const y = calc.getCorner() === 'bottom' ? rect.height : 0;
+      flip.animateFlippingTo(calc.getPosition(), { x, y }, commit);
       fallbackTimer = window.setTimeout(() => { if (commit) commitLivePage(); cleanup(); }, 1200);
+    },
+    abortGesture() {
+      if (touchY === null || liveCommitted || settled) return;
+      aborted = true;
+      const renderer = engine.pageFlip.getRender();
+      if (userTouchStarted && !renderer.animation) controller.settle(false);
+      renderer.finishAnimation();
+      cleanup();
+      invalidatePageTurnEngine();
     }
   };
   engine.host.dataset.pageTurn = direction > 0 ? 'next' : 'prev';
@@ -1633,9 +1677,9 @@ function clearPendingProgrammaticTurn() {
   document.querySelector('.page-turn-pending')?.remove();
 }
 
-function queueProgrammaticTurn(direction, targetDate) {
+function queueProgrammaticTurn(direction, targetDate, touchY) {
   if (pendingProgrammaticTurn) return;
-  pendingProgrammaticTurn = { direction, fromDate: dateKey(selectedDate), targetDate: new Date(targetDate) };
+  pendingProgrammaticTurn = { direction, touchY, fromDate: dateKey(selectedDate), targetDate: new Date(targetDate) };
   showPendingPageTurnHost(direction);
   syncPageTurnNavigation();
   schedulePageTurnPrewarm(0);
@@ -1654,11 +1698,11 @@ function resumePendingProgrammaticTurn() {
   if (!pending || activePageTurn || pending.fromDate !== dateKey(selectedDate)) return;
   const engine = getPreparedPageTurnEngine();
   if (!engine) return;
-  const turn = createPageTurnController(engine, pending.targetDate, pending.direction);
+  const turn = createPageTurnController(engine, pending.targetDate, pending.direction, pending.touchY);
   if (turn) requestAnimationFrame(() => turn.startProgrammatic());
 }
 
-function switchDay(direction) {
+function switchDay(direction, touchY = null) {
   if (activePageTurn) return;
   const next = addDays(selectedDate, direction);
   if (!inRange(next)) return;
@@ -1671,9 +1715,9 @@ function switchDay(direction) {
     return;
   }
   const engine = getPreparedPageTurnEngine();
-  const turn = engine ? createPageTurnController(engine, next, direction) : null;
+  const turn = engine ? createPageTurnController(engine, next, direction, touchY) : null;
   if (!turn) {
-    queueProgrammaticTurn(direction, next);
+    queueProgrammaticTurn(direction, next, touchY);
     return;
   }
   requestAnimationFrame(() => turn?.startProgrammatic());
@@ -1772,6 +1816,7 @@ app.addEventListener('touchstart', event => {
     gesture = { pinch: true, startDistance: Math.hypot(first.clientX - second.clientX, first.clientY - second.clientY) };
     if (event.cancelable) event.preventDefault();
   } else if (event.touches.length === 1 && !isInputTarget(event.target)) {
+    centerSwipeTrack();
     const touch = event.touches[0];
     gesture = {
       pinch: false,
@@ -1835,30 +1880,39 @@ app.addEventListener('touchend', event => {
   } else if (!gesture.pinch && gesture.turn) {
     const directionalVelocity = gesture.turn.direction > 0 ? -gesture.velocityX : gesture.velocityX;
     const commit = gesture.turn.progress >= .46 || (gesture.turn.progress >= .08 && directionalVelocity > .42);
-    const turn = gesture.turn;
-    let framesRemaining = displayMotionProfile.releaseFrames;
-    const settleAfterPaint = () => requestAnimationFrame(() => {
-      framesRemaining--;
-      if (framesRemaining > 0) settleAfterPaint();
-      else if (activePageTurn === turn) turn.settle(commit);
-    });
-    settleAfterPaint();
+    gesture.turn.settle(commit);
   } else if (!gesture.pinch && !gesture.busy && gesture.axis !== 'vertical' && currentView === 'day' && !menuOpen) {
     const touch = event.changedTouches[0];
     const deltaX = touch.clientX - gesture.x;
     const deltaY = touch.clientY - gesture.y;
     if (Math.abs(deltaX) > 65 && Math.abs(deltaX) > Math.abs(deltaY) * 1.3) {
       if (event.cancelable) event.preventDefault();
-      switchDay(deltaX < 0 ? 1 : -1);
+      switchDay(deltaX < 0 ? 1 : -1, gesture.y);
     }
   }
   gesture = null;
+  requestAnimationFrame(centerSwipeTrack);
 }, swipeListenerOptions);
 
-app.addEventListener('touchcancel', () => {
+function cancelGesture() {
   gesture?.turn?.settle(false);
   gesture = null;
-}, { capture: true });
+  requestAnimationFrame(centerSwipeTrack);
+}
+app.addEventListener('touchcancel', cancelGesture, { capture: true });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    // A native tab switch must not also commit an unfinished day change.
+    gesture = null;
+    activePageTurn?.abortGesture();
+    if (pendingProgrammaticTurn?.touchY != null) {
+      clearPendingProgrammaticTurn();
+      syncPageTurnNavigation();
+    }
+  } else centerSwipeTrack();
+});
+window.addEventListener('pageshow', centerSwipeTrack);
+window.addEventListener('scrollend', centerSwipeTrack);
 
 window.addEventListener('keydown', event => {
   if (currentView !== 'day' || menuOpen || isInputTarget(event.target)) return;
@@ -1868,10 +1922,14 @@ window.addEventListener('keydown', event => {
 });
 
 window.addEventListener('beforeunload', () => localStorage.setItem(STORE_KEY, JSON.stringify(data)));
+let lastScrollY = scrollY;
 window.addEventListener('scroll', () => {
+  if (scrollY === lastScrollY) return;
+  lastScrollY = scrollY;
   invalidatePageTurnEngine(120);
 }, { passive: true });
 window.addEventListener('resize', () => {
+  centerSwipeTrack();
   requestAnimationFrame(autoGrowTextareas);
   markPageTurnDirty();
 });

@@ -326,7 +326,7 @@ test('draws mirrored muted content on the paper backside', async ({ page }) => {
   await page.waitForFunction(() => {
     const engine = window.__study.getPageTurnEngine();
     const current = engine?.pageFlip.getPageCollection().getPage(engine.currentIndex);
-    return current?.image?.complete && current?.pageTurnBacksideStyle;
+    return window.__study.isPageTurnReady() && current?.image?.width && current.pageTurnBacksideStyle;
   });
 
   const faces = await page.evaluate(() => {
@@ -812,7 +812,7 @@ test('fallback claims the first horizontal move over a task, including during an
 
 test('native horizontal dragging stays inside the day view in both directions', async ({ page, context }) => {
   const client = await context.newCDPSession(page);
-  const viewport = page.locator('.swipe-viewport');
+  const viewport = page.locator('html');
   const offset = () => viewport.evaluate(el => el.scrollLeft - el.clientWidth);
   for (const direction of [-1, 1]) {
     await page.waitForFunction(() => window.__study.isPageTurnReady() && !document.body.classList.contains('page-turn-active'));
@@ -828,8 +828,8 @@ test('native horizontal dragging stays inside the day view in both directions', 
     await expect.poll(async () => -direction * await offset()).toBeGreaterThan(100);
     expect(await page.evaluate(() => ({
       left: document.querySelector('#app > .page').getBoundingClientRect().left,
-      scrollX, scrollY, folding: document.body.classList.contains('page-turn-active')
-    }))).toEqual({ left: 0, scrollX: 0, scrollY: 0, folding: true });
+      scrollY, folding: document.body.classList.contains('page-turn-active')
+    }))).toEqual({ left: 0, scrollY: 0, folding: true });
     await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     await expect(page.locator('.date-heading strong')).toHaveText(direction < 0 ? '07 / 14' : '07 / 13');
     await expect.poll(offset).toBe(0);
@@ -874,4 +874,71 @@ test('uses the refined wheel pointer and view-level motion', async ({ page }) =>
   await expect(page.locator('.wheel-pointer svg')).toBeVisible();
   await expect(page.locator('.pointer-ring')).toHaveCount(1);
   expect(await page.locator('.wheel-stage').evaluate(element => getComputedStyle(element).animationName)).toBe('wheelEnter');
+});
+
+test('only repaints moving folds and releases short flicks from the held position', async ({ page }) => {
+  await page.waitForFunction(() => window.__study.isPageTurnReady());
+  const result = await page.evaluate(async () => {
+    const engine = window.__study.getPageTurnEngine();
+    const renderer = engine.pageFlip.getRender();
+    const clear = renderer.clear;
+    let paints = 0;
+    renderer.clear = () => { paints++; clear(); };
+    const waitFrames = async count => {
+      for (let i = 0; i < count; i++) await new Promise(requestAnimationFrame);
+    };
+    await waitFrames(6);
+    const idle = paints;
+    const target = document.querySelector('#app');
+    const send = (type, x) => {
+      const point = new Touch({ identifier: 42, target, clientX: x, clientY: 360 });
+      target.dispatchEvent(new TouchEvent(type, {
+        bubbles: true, cancelable: true, touches: type === 'touchend' ? [] : [point], changedTouches: [point]
+      }));
+    };
+    send('touchstart', 250);
+    send('touchmove', 200);
+    await waitFrames(2);
+    const moved = paints;
+    await waitFrames(6);
+    const held = paints;
+    send('touchmove', 177);
+    const before = engine.controller.progress;
+    send('touchend', 177);
+    return { idle, moved, held, before, after: engine.controller.progress };
+  });
+  expect(result.idle).toBe(0);
+  expect(result.moved).toBe(1);
+  expect(result.held).toBe(result.moved);
+  expect(result.before).toBeLessThan(.3);
+  expect(result.after).toBe(result.before);
+  await expect(page.locator('.date-heading strong')).toHaveText('07 / 14');
+});
+
+test('a tab switch during a right swipe leaves the date intact and the next swipe works', async ({ page, context }) => {
+  await page.locator('[data-action="menu"]').click();
+  await page.getByRole('button', { name: /月视图/ }).click();
+  await page.locator('[data-date="2026-07-21"]').click();
+  const client = await context.newCDPSession(page);
+  for (const interrupted of [true, false]) {
+    await page.waitForFunction(() => window.__study.isPageTurnReady() && scrollX === innerWidth);
+    for (let n = 0; n <= 7; n++) {
+      await client.send('Input.dispatchTouchEvent', {
+        type: n ? 'touchMove' : 'touchStart',
+        touchPoints: [{ x: 132 + 31 * n, y: 433 - n }]
+      });
+    }
+    await expect(page.locator('.page-turn-host')).toBeVisible();
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    if (interrupted) {
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+        delete document.hidden;
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+    }
+    await expect(page.locator('.page-turn-host')).toBeHidden();
+    await expect(page.locator('.date-heading strong')).toHaveText(interrupted ? '07 / 21' : '07 / 20');
+  }
 });
