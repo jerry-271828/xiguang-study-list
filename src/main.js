@@ -881,121 +881,40 @@ window.__study.isPageTurnReady = () => {
   );
 };
 
-// Rendering an SVG foreignObject through an <img>/Image (needed below to get
-// a bitmap onto a canvas) turned out to be unreliable with this app's full
-// stylesheet: text (CJK and Latin alike) silently failed to render — icons
-// and borders painted fine, but every text node came out blank — once the
-// injected <style> block got large/complex enough. Bisecting confirmed it's
-// not one bad rule (splitting the stylesheet in half still broke text in
-// each half individually once *recombined*); the fix that actually worked
-// end-to-end was shrinking the injected CSS to only what this specific
-// snapshot's markup can match: base/tag selectors (*, body, svg, button...)
-// plus rules whose selector references a class actually present in the
-// snapshot. Also drop @keyframes (frozen snapshots never animate — see
-// preparePageTurnSnapshot's `animation:none!important`) and @import (the
-// raster embeds the exact glyph subset it needs instead) since neither can
-// ever be relevant.
-function pageTurnRelevantStyles(snapshot, embeddedFontCss = '') {
-  const usedClasses = new Set(['page', 'page-turn-static-field', 'is-placeholder']);
+// Keep the SVG stylesheet small (large unrelated rules can suppress text
+// in foreignObject). Include the same inline @font-face rules as the page.
+function pageTurnRelevantStyles(snapshot) {
+  const usedClasses = new Set(['page-turn-raster-root', ...snapshot.classList]);
   snapshot.querySelectorAll('*').forEach(element => element.classList.forEach(name => usedClasses.add(name)));
 
   let css = '';
+  const collect = rules => {
+    for (const rule of rules) {
+      if (rule.type === CSSRule.MEDIA_RULE) {
+        // An SVG image has its own viewport and may report a light theme.
+        if (matchMedia(rule.conditionText).matches) collect(rule.cssRules);
+      } else if (rule.type === CSSRule.FONT_FACE_RULE) {
+        css += rule.cssText;
+      } else if (rule.type === CSSRule.STYLE_RULE) {
+        const selector = rule.selectorText;
+        if (selector === ':root') {
+          css += `.page-turn-raster-root { ${rule.style.cssText} }`;
+        } else if (!/[.#]/.test(selector) || [...usedClasses].some(name => selector.includes(`.${name}`))) {
+          css += rule.cssText;
+        }
+      }
+    }
+  };
   for (const sheet of document.styleSheets) {
     let rules;
-    try { rules = Array.from(sheet.cssRules); }
+    try { rules = sheet.cssRules; }
     catch { continue; }
-    for (const rule of rules) {
-      if (rule.type === CSSRule.KEYFRAMES_RULE || rule.type === CSSRule.IMPORT_RULE) continue;
-      if (rule.type !== CSSRule.STYLE_RULE) { css += `${rule.cssText}\n`; continue; }
-      const selector = rule.selectorText || '';
-      const matchesUsedClass = selector.includes(':root') || [...usedClasses].some(name => selector.includes(`.${name}`));
-      const isClasslessBaseRule = !selector.includes('.') && !selector.includes('#');
-      if (matchesUsedClass || isClasslessBaseRule) css += `${rule.cssText}\n`;
-    }
+    collect(rules);
   }
-
-  // :root-scoped custom properties (--paper/--ink/...) don't match inside the
-  // isolated foreignObject content below (it has no <html> element), so
-  // re-declare them on a class we control instead of relying on inheritance
-  // from the real document.
-  const rootBlock = css.match(/:root\s*\{[^}]*\}/);
-  const rootVars = rootBlock ? rootBlock[0].replace(/^:root/, '.page-turn-raster-root') : '';
-  // The font-face rules passed here contain only the unique glyphs used by
-  // the prepared pages, with their WOFF2 files embedded as data URLs. That
-  // keeps the canvas snapshot on the same Noto Serif SC / Urbanist faces as
-  // the live DOM without shipping the full 24MB+ CJK family. If the subset
-  // is still loading (or the network is unavailable), the original
-  // role-specific CSS stacks remain intact, so serif copy falls back to a
-  // serif face instead of every element being flattened to PingFang SC.
-  return `${embeddedFontCss}
-    ${css}
-    ${rootVars}
-  `;
+  return css;
 }
 
-const pageTurnStaticFontText = `
-  ${QUOTES.join('')}${WEEKDAYS.join('')}${SUBJECTS.join('')}
-  ${workItems(new Date(2026, 6, 13)).flatMap(item => [item.text, item.tail]).join('')}
-  ${workItems(new Date(2026, 6, 14)).flatMap(item => [item.text, item.tail]).join('')}
-  隙光盛夏清单收起展开工具栏日视图周视图月视图本周统计总统计赠语收藏摸鱼转盘
-  轻触复制已完成未完成标记完成上一天下一天星期自由书写循序而行今日总目标
-  日结日记今日留下的光自动保存本周小结周统计计划字数日记字数计划项进行中
-  把一周的细小光亮轻轻收拢未完成分布按学科返回日清单第项内容补充收藏赠语
-  0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz /·，。、“”！？：；（）—-+%…
-`;
-const pageTurnFontCharacters = [...new Set(Array.from(pageTurnStaticFontText))].sort().join('');
-let pageTurnEmbeddedFontCss = '';
-let pageTurnEmbeddedFontKey = '';
-let pageTurnEmbeddedFontPending = false;
-
-function dataUrlForBlob(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(reader.error || new Error('font data URL conversion failed'));
-    reader.readAsDataURL(blob);
-  });
-}
-
-async function embeddedPageTurnFontCss(characters) {
-  const endpoint = new URL('https://fonts.googleapis.com/css2');
-  endpoint.searchParams.append('family', 'Noto Serif SC:wght@400;500;600');
-  endpoint.searchParams.append('family', 'Urbanist:wght@400;500;600');
-  endpoint.searchParams.set('display', 'block');
-  endpoint.searchParams.set('text', characters);
-
-  const cssResponse = await fetch(endpoint, { mode: 'cors', cache: 'force-cache' });
-  if (!cssResponse.ok) throw new Error(`page-turn font CSS failed: ${cssResponse.status}`);
-  const css = await cssResponse.text();
-  const fontUrls = [...new Set([...css.matchAll(/url\((['"]?)(https:\/\/[^)'"\s]+)\1\)/g)].map(match => match[2]))];
-  const embeddedUrls = new Map(await Promise.all(fontUrls.map(async url => {
-    const response = await fetch(url, { mode: 'cors', cache: 'force-cache' });
-    if (!response.ok) throw new Error(`page-turn font failed: ${response.status}`);
-    return [url, await dataUrlForBlob(await response.blob())];
-  })));
-  return css.replace(/url\((['"]?)(https:\/\/[^)'"\s]+)\1\)/g, (match, quote, url) =>
-    embeddedUrls.has(url) ? `url("${embeddedUrls.get(url)}")` : match);
-}
-
-function refreshPageTurnEmbeddedFonts() {
-  if (pageTurnFontCharacters === pageTurnEmbeddedFontKey || pageTurnEmbeddedFontPending) return;
-
-  pageTurnEmbeddedFontPending = true;
-  embeddedPageTurnFontCss(pageTurnFontCharacters).then(css => {
-    pageTurnEmbeddedFontPending = false;
-    if (!css) return;
-    pageTurnEmbeddedFontCss = css;
-    pageTurnEmbeddedFontKey = pageTurnFontCharacters;
-    // Keep the already-prepared fallback engine usable while an idle rebuild
-    // swaps in the exact font subset; typography refinement should never make
-    // a user's next gesture lose its animation.
-    schedulePageTurnPrewarm(40);
-  }).catch(() => {
-    pageTurnEmbeddedFontPending = false;
-  });
-}
-
-function rasterizePageToImage(snapshot, width, canvasHeight, contentOffsetY, scale, embeddedFontCss = '') {
+function rasterizePageToImage(snapshot, width, canvasHeight, contentOffsetY, scale) {
   return new Promise((resolve, reject) => {
     const svgNS = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(svgNS, 'svg');
@@ -1010,9 +929,10 @@ function rasterizePageToImage(snapshot, width, canvasHeight, contentOffsetY, sca
     const wrapper = document.createElement('div');
     wrapper.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
     wrapper.className = 'page-turn-raster-root';
+    wrapper.lang = document.documentElement.lang;
     wrapper.style.cssText = `position:relative; width:${width}px; height:${canvasHeight}px; background:var(--paper); overflow:hidden;`;
     const styleEl = document.createElement('style');
-    styleEl.textContent = pageTurnRelevantStyles(snapshot, embeddedFontCss);
+    styleEl.textContent = pageTurnRelevantStyles(snapshot);
     snapshot.style.position = 'absolute';
     snapshot.style.top = `${contentOffsetY}px`;
     snapshot.style.left = '0';
@@ -1076,7 +996,7 @@ window.__study.getPageTurnFontState = () => {
   const rasterStyles = snapshot ? pageTurnRelevantStyles(snapshot) : '';
   const dateHeading = source?.querySelector('.date-heading strong');
   return {
-    mode: pageTurnEmbeddedFontCss ? 'embedded-webfonts' : 'role-preserving-fallback',
+    mode: 'embedded-webfonts',
     forcesUniversalFont: /\.page-turn-raster-root\s*,\s*\.page-turn-raster-root\s+\*\s*\{[^}]*font-family/i.test(rasterStyles),
     serifStack: getComputedStyle(document.documentElement).getPropertyValue('--font-serif').trim(),
     sansStack: getComputedStyle(document.documentElement).getPropertyValue('--font-sans').trim(),
@@ -1115,8 +1035,13 @@ function preparePageTurnSnapshot(snapshot, pageWidth) {
   document.body.append(measureHost);
   measureHost.append(snapshot);
   try {
-    const responsiveType = snapshot.querySelector('.quote');
-    if (responsiveType) responsiveType.style.fontSize = getComputedStyle(responsiveType).fontSize;
+    // Resolve viewport units and safe-area insets before leaving the document.
+    const pageStyle = getComputedStyle(snapshot);
+    snapshot.style.paddingTop = pageStyle.paddingTop;
+    snapshot.style.paddingBottom = pageStyle.paddingBottom;
+    snapshot.querySelectorAll('.quote, .date-heading strong, .saturday-title, .stats-hero h1').forEach(element => {
+      element.style.fontSize = getComputedStyle(element).fontSize;
+    });
     snapshot.querySelectorAll('.line-input').forEach(autoGrowLineInput);
     snapshot.querySelectorAll('.saturday-task textarea').forEach(element => {
       element.style.height = 'auto';
@@ -1176,9 +1101,14 @@ function hidePageTurnSpineShadow(pageFlip) {
   render.pageTurnSpineShadowHidden = true;
 }
 
-function installPageTurnBacksides(pageFlip) {
+function installPageTurnPaper(pageFlip) {
   const context = pageFlip.getRender().getContext();
-  const paperColor = getComputedStyle(document.documentElement).getPropertyValue('--paper').trim() || '#f6f3eb';
+  const paperColor = getComputedStyle(document.documentElement).getPropertyValue('--paper').trim();
+  // StPageFlip normally paints a white rectangle behind every fold.
+  pageFlip.getRender().clear = () => {
+    context.fillStyle = paperColor;
+    context.fillRect(0, 0, context.canvas.width, context.canvas.height);
+  };
   pageFlip.getPageCollection().getPages().forEach(page => {
     const drawFront = page.draw.bind(page);
     page.pageTurnBacksideActive = false;
@@ -1287,12 +1217,14 @@ function createPageTurnEngine(oldRect, viewportTop, turnHeight, startPage, hrefs
   // calls ui.update() -> resizeCanvas(), which would reset the backing store
   // back to 1x and wipe our DPR fix below if we only fixed it synchronously
   // here. The library fires 'init' right after that timeout's update() runs,
-  // so re-apply the fix there too — host stays hidden the whole time so
-  // there's nothing to see regardless of which of these actually lands last.
-  pageFlip.on('init', () => fixPageTurnCanvasDpr(pageFlip));
+  // so immediately repaint in case image decoding finished first.
+  pageFlip.on('init', () => {
+    fixPageTurnCanvasDpr(pageFlip);
+    pageFlip.getRender().drawFrame();
+  });
   pageFlip.loadFromImages(hrefs);
   hidePageTurnSpineShadow(pageFlip);
-  installPageTurnBacksides(pageFlip);
+  installPageTurnPaper(pageFlip);
   fixPageTurnCanvasDpr(pageFlip);
   pageFlip.update();
   fixPageTurnCanvasDpr(pageFlip);
@@ -1321,14 +1253,13 @@ async function buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight) {
 
   const pageWidth = oldPage.getBoundingClientRect().width;
   const pageTurnDpr = pageTurnDprForSize(pageWidth, turnHeight);
-  const embeddedFontCss = pageTurnEmbeddedFontCss;
   // Per-date rasters are keyed by everything baked into the bitmap: page
-  // size, scroll offset and font mode (the signature) plus the content
-  // epoch. Consecutive flips share two of their three pages with the
+  // size and scroll offset plus the content epoch (including theme changes).
+  // Consecutive flips share two of their three pages with the
   // previous build, so cache hits turn the post-flip rebuild into a single
   // new rasterization instead of three — cheap enough to finish between two
   // quick successive swipes.
-  const signature = `${Math.round(pageWidth)}x${Math.round(turnHeight)}@${Math.round(contentOffsetY)}:${embeddedFontCss ? 'webfont' : 'fallback'}`;
+  const signature = `${Math.round(pageWidth)}x${Math.round(turnHeight)}@${Math.round(contentOffsetY)}`;
   if (pageTurnImageCache.signature !== signature || pageTurnImageCache.epoch !== pageTurnContentEpoch) {
     pageTurnImageCache.signature = signature;
     pageTurnImageCache.epoch = pageTurnContentEpoch;
@@ -1349,7 +1280,7 @@ async function buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight) {
       await new Promise(resolve => window.setTimeout(resolve, 0));
       const snapshot = key === dateKey(date) ? clonePageSnapshot(oldPage, key) : pageSnapshotForDate(item);
       preparePageTurnSnapshot(snapshot, pageWidth);
-      href = await rasterizePageToImage(snapshot, pageWidth, turnHeight, contentOffsetY, pageTurnDpr, embeddedFontCss);
+      href = await rasterizePageToImage(snapshot, pageWidth, turnHeight, contentOffsetY, pageTurnDpr);
     }
     pageTurnImageCache.hrefs.set(key, href);
     while (pageTurnImageCache.hrefs.size > 8) {
@@ -1357,18 +1288,11 @@ async function buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight) {
     }
     hrefs.push(href);
   }
-  // Start font subsetting only after the immediately usable fallback images
-  // are finished, so the extra network work cannot delay the first gesture.
-  // Only built-in interface copy is sent to the Google Fonts endpoint.
-  // Journal and task content stay local; custom glyphs use the matching
-  // serif/sans fallback stack in the turn snapshot.
-  refreshPageTurnEmbeddedFonts();
   return {
     dates,
     dateKeys: dates.map(dateKey),
     currentIndex,
-    hrefs,
-    fontMode: embeddedFontCss ? 'embedded-webfonts' : 'role-preserving-fallback'
+    hrefs
   };
 }
 
@@ -1393,18 +1317,34 @@ async function preparePageTurnEngine(date = selectedDate) {
   const turnHeight = innerHeight;
   const contentOffsetY = oldRect.top;
   const epoch = pageTurnContentEpoch;
+  const isStale = () => activePageTurn || currentView !== 'day' ||
+    dateKey(date) !== dateKey(selectedDate) || epoch !== pageTurnContentEpoch;
   pageTurnPrepareActive = true;
   try {
+    await document.fonts.ready;
     const built = await buildPageTurnImages(date, oldPage, contentOffsetY, turnHeight);
     // Rasterization is async (awaits Image decode); if the world moved on
     // while it ran — a turn started, the view changed, the selected date
     // moved, or the page content itself changed — this result is stale.
     // Drop it and let the trailing rerun rebuild from the current state.
-    if (activePageTurn || currentView !== 'day' || dateKey(date) !== dateKey(selectedDate) || epoch !== pageTurnContentEpoch) {
+    if (isStale()) {
       pageTurnPrepareQueued = true;
       return null;
     }
-    return applyPreparedPageTurnImages(built, oldRect, viewportTop, turnHeight, contentOffsetY, date);
+    applyPreparedPageTurnImages(built, oldRect, viewportTop, turnHeight, contentOffsetY, date);
+    // Until the PNGs load, StPageFlip draws a full white loading page.
+    // Keep the live DOM visible until the first real frame is ready.
+    pageTurnDirty = true;
+    const pages = pageTurnEngine.pageFlip.getPageCollection().getPages();
+    await Promise.all(pages.map(page => page.image.decode()));
+    if (isStale()) {
+      pageTurnPrepareQueued = true;
+      return null;
+    }
+    pageTurnEngine.pageFlip.getRender().drawFrame();
+    pageTurnDirty = false;
+    if (pendingProgrammaticTurn) requestAnimationFrame(resumePendingProgrammaticTurn);
+    return pageTurnEngine;
   } finally {
     pageTurnPrepareActive = false;
     if (pageTurnPrepareQueued) {
@@ -1443,21 +1383,18 @@ function applyPreparedPageTurnImages(built, oldRect, viewportTop, turnHeight, co
     pageTurnEngine.host.style.top = `${viewportTop}px`;
     pageTurnEngine.pageFlip.getRender().finishAnimation();
     pageTurnEngine.pageFlip.updateFromImages(built.hrefs);
-    installPageTurnBacksides(pageTurnEngine.pageFlip);
+    installPageTurnPaper(pageTurnEngine.pageFlip);
     pageTurnEngine.pageFlip.turnToPage(built.currentIndex);
     pageTurnEngine.pageFlip.update();
     fixPageTurnCanvasDpr(pageTurnEngine.pageFlip);
   }
 
   pageTurnEngine.host.style.visibility = 'hidden';
-  pageTurnEngine.host.dataset.pageTurnFontMode = built.fontMode;
+  pageTurnEngine.host.dataset.pageTurnFontMode = 'embedded-webfonts';
   pageTurnEngine.currentIndex = built.currentIndex;
   pageTurnEngine.dateKeys = built.dateKeys;
   pageTurnEngine.preparedDate = dateKey(date);
   pageTurnEngine.contentOffsetY = contentOffsetY;
-  pageTurnDirty = false;
-  if (pendingProgrammaticTurn) requestAnimationFrame(resumePendingProgrammaticTurn);
-  return pageTurnEngine;
 }
 
 function syncPageTurnNavigation() {
@@ -1494,7 +1431,7 @@ function markPageTurnDirty() {
 // The prepared engine no longer matches the live page (regenerated DOM after
 // render(), moved scroll offset) but the content each raster was built from
 // is intact — rebuild the engine while letting the raster cache do its job.
-// Anything the rasters do bake in (size, offset, font mode) is covered by the
+// Anything the rasters do bake in (size, offset) is covered by the
 // cache signature check in buildPageTurnImages, not by this.
 function invalidatePageTurnEngine(delay) {
   pageTurnDirty = true;
@@ -1926,6 +1863,15 @@ window.addEventListener('resize', () => {
   requestAnimationFrame(autoGrowTextareas);
   markPageTurnDirty();
 });
-document.fonts?.ready.then(autoGrowTextareas);
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  // A turn already in progress can finish against the live page. Never
+  // keep an old-theme bitmap over the newly themed document.
+  if (activePageTurn) {
+    activePageTurn.host.style.visibility = 'hidden';
+    document.body.classList.remove('page-turn-active');
+  }
+  markPageTurnDirty();
+});
 render();
+document.fonts.ready.then(autoGrowTextareas);
 sampleDisplayRefreshRate();

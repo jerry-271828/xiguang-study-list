@@ -204,11 +204,80 @@ test('preserves the live typography roles in page-turn snapshots', async ({ page
   });
   expect(numericRoles.every(family => fontFamilies(family)[0] === 'Xiguang Numerals')).toBe(true);
 
-  await page.waitForTimeout(500);
-  await expect(page.locator('.page-turn-host')).toHaveAttribute(
-    'data-page-turn-font-mode',
-    /^(role-preserving-fallback|embedded-webfonts)$/
-  );
+  await expect(page.locator('.page-turn-host')).toHaveAttribute('data-page-turn-font-mode', 'embedded-webfonts');
+});
+
+test('matches live text pixels when switching to the flip canvas', async ({ page }) => {
+  await page.waitForFunction(() => window.__study.isPageTurnReady());
+  await page.evaluate(() => Promise.all(document.querySelector('.page').getAnimations({ subtree: true })
+    .filter(animation => animation.effect.getTiming().iterations !== Infinity)
+    .map(animation => animation.finished)));
+  const live = await page.screenshot();
+  const differences = await page.evaluate(async png => {
+    const screen = new Image();
+    screen.src = 'data:image/png;base64,' + png;
+    await screen.decode();
+    const canvas = window.__study.getPageTurnCanvas();
+    const reference = document.createElement('canvas');
+    reference.width = canvas.width;
+    reference.height = canvas.height;
+    reference.getContext('2d').drawImage(screen, 0, 0);
+
+    return ['.quote > span:nth-child(2)', '.date-heading strong', '.date-heading span', '.task-number', '.task-content > span'].map(selector => {
+      const range = document.createRange();
+      range.selectNodeContents(document.querySelector(selector));
+      const { x, y, width, height } = range.getBoundingClientRect();
+      const rect = [x, y, width, height].map(value => Math.round(value * devicePixelRatio));
+      const pixels = node => node.getContext('2d').getImageData(...rect).data;
+      const before = pixels(reference);
+      const after = pixels(canvas);
+      // Compare the strokes, ignoring paper grain and minor antialiasing.
+      let ink = 0;
+      let changed = 0;
+      for (let i = 0; i < before.length; i += 4) {
+        if (before[i] < 215) ink++;
+        if (Math.abs(before[i] - after[i]) > 25) changed++;
+      }
+      return { selector, ratio: changed / ink };
+    });
+  }, live.toString('base64'));
+  for (const { selector, ratio } of differences) expect(ratio, selector).toBeLessThan(.15);
+});
+
+test('keeps both sides of the page dark after switching system themes', async ({ page }) => {
+  await page.waitForFunction(() => window.__study.isPageTurnReady());
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.waitForFunction(() => {
+    const engine = window.__study.getPageTurnEngine();
+    const paper = getComputedStyle(document.documentElement).getPropertyValue('--paper').trim();
+    return window.__study.isPageTurnReady() &&
+      engine.pageFlip.getPageCollection().getPages().every(p => p.pageTurnBacksideStyle.paperColor === paper);
+  });
+  const result = await page.evaluate(async () => {
+    const engine = window.__study.getPageTurnEngine();
+    const canvas = window.__study.getPageTurnCanvas();
+    const sample = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    const averageRed = image => {
+      sample.drawImage(image, 0, 0, 16, 32);
+      const pixels = sample.getImageData(0, 0, 16, 32).data;
+      let sum = 0;
+      for (let i = 0; i < pixels.length; i += 4) sum += pixels[i];
+      return sum / (16 * 32);
+    };
+    const pages = engine.pageFlip.getPageCollection().getPages();
+    const fronts = pages.map(p => averageRed(p.image));
+    const frames = [];
+    document.querySelector('[data-action="next-day"]').click();
+    while (document.body.classList.contains('page-turn-active')) {
+      frames.push(averageRed(canvas));
+      await new Promise(requestAnimationFrame);
+    }
+    return { fronts, frames, backsideDraws: pages[0].pageTurnBacksideDrawCount };
+  });
+  expect(result.backsideDraws).toBeGreaterThan(0);
+  expect(result.frames.length).toBeGreaterThan(1);
+  expect(Math.max(...result.fronts, ...result.frames)).toBeLessThan(80);
+  await expect(page.locator('.date-heading strong')).toHaveText('07 / 14');
 });
 
 test('keeps responsive quote size in page-turn rasters', async ({ page }) => {
