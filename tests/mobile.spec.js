@@ -876,7 +876,7 @@ test('uses the refined wheel pointer and view-level motion', async ({ page }) =>
   expect(await page.locator('.wheel-stage').evaluate(element => getComputedStyle(element).animationName)).toBe('wheelEnter');
 });
 
-test('only repaints moving folds and releases short flicks from the held position', async ({ page }) => {
+test('composites folds without redrawing the page and releases flicks from the held position', async ({ page }) => {
   await page.waitForFunction(() => window.__study.isPageTurnReady());
   const result = await page.evaluate(async () => {
     const engine = window.__study.getPageTurnEngine();
@@ -900,15 +900,20 @@ test('only repaints moving folds and releases short flicks from the held positio
     send('touchmove', 200);
     await waitFrames(2);
     const moved = paints;
+    const sheet = engine.pageFlip.getPageCollection().getPage(engine.currentIndex).image.parentElement;
+    const transform = sheet.style.transform;
     await waitFrames(6);
+    const stationary = sheet.style.transform === transform;
     const held = paints;
     send('touchmove', 177);
     const before = engine.controller.progress;
     send('touchend', 177);
-    return { idle, moved, held, before, after: engine.controller.progress };
+    return { idle, moved, held, transform, stationary, before, after: engine.controller.progress };
   });
   expect(result.idle).toBe(0);
-  expect(result.moved).toBe(1);
+  expect(result.moved).toBe(0);
+  expect(result.transform).toContain('rotate(');
+  expect(result.stationary).toBe(true);
   expect(result.held).toBe(result.moved);
   expect(result.before).toBeLessThan(.3);
   expect(result.after).toBe(result.before);
@@ -941,4 +946,45 @@ test('a tab switch during a right swipe leaves the date intact and the next swip
     await expect(page.locator('.page-turn-host')).toBeHidden();
     await expect(page.locator('.date-heading strong')).toHaveText(interrupted ? '07 / 21' : '07 / 20');
   }
+});
+
+test('slow drags move the corner between sparse touch events without a jump or overshoot', async ({ page }) => {
+  await page.waitForFunction(() => window.__study.isPageTurnReady());
+  const result = await page.evaluate(async () => {
+    const target = document.querySelector('#app');
+    const send = (type, x) => {
+      const point = new Touch({ identifier: 9, target, clientX: x, clientY: 400 });
+      target.dispatchEvent(new TouchEvent(type, {
+        bubbles: true, cancelable: true, touches: type === 'touchcancel' ? [] : [point], changedTouches: [point]
+      }));
+    };
+    const engine = window.__study.getPageTurnEngine();
+    send('touchstart', 340);
+    send('touchmove', 326);
+    const sheet = engine.pageFlip.getPageCollection().getPage(engine.currentIndex).image.parentElement;
+    const sample = async () => {
+      await new Promise(requestAnimationFrame);
+      const matrix = new DOMMatrix(sheet.style.transform);
+      return { x: matrix.e, y: matrix.f };
+    };
+    const start = await sample();
+    await sample();
+    await sample();
+    send('touchmove', 322);
+    const positions = [];
+    for (let i = 0; i < 6; i++) positions.push((await sample()).x);
+    send('touchmove', 326);
+    const reversed = await sample();
+    send('touchcancel', 326);
+    return { start, positions, reversed, width: innerWidth };
+  });
+  expect(result.start.x).toBeGreaterThan(result.width - 45);
+  expect(result.start.y).toBeLessThan(30);
+  expect(result.positions[0]).toBeLessThan(result.start.x);
+  expect(result.positions[1]).toBeLessThan(result.positions[0]);
+  expect(result.positions[2]).toBeLessThan(result.positions[1]);
+  expect(result.positions[5]).toBe(result.positions[4]);
+  expect(result.reversed.x).toBeCloseTo(result.start.x, 1);
+  await expect(page.locator('.page-turn-host')).toBeHidden();
+  await expect(page.locator('.date-heading strong')).toHaveText('07 / 13');
 });

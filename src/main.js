@@ -1,4 +1,5 @@
 import './style.css';
+import { createFoldLayers } from './fold-layers.js';
 import { PageFlip } from 'page-flip';
 
 const START = new Date(2026, 6, 13);
@@ -921,6 +922,23 @@ function pageTurnRelevantStyles(snapshot) {
   return css;
 }
 
+// Promote the snapshot during prewarm. Attaching a deferred 2D canvas to a
+// moving layer can otherwise cause an expensive raster/upload on first drag.
+async function prepareFoldSurface(canvas) {
+  if (!window.createImageBitmap) return canvas;
+  const surface = document.createElement('canvas');
+  surface.width = canvas.width;
+  surface.height = canvas.height;
+  const context = surface.getContext('bitmaprenderer');
+  if (!context) return canvas;
+  try {
+    context.transferFromImageBitmap(await createImageBitmap(canvas));
+    return surface;
+  } catch {
+    return canvas;
+  }
+}
+
 function rasterizePageToImage(snapshot, width, canvasHeight, contentOffsetY, scale) {
   return new Promise((resolve, reject) => {
     const svgNS = 'http://www.w3.org/2000/svg';
@@ -955,10 +973,12 @@ function rasterizePageToImage(snapshot, width, canvasHeight, contentOffsetY, sca
       const canvas = document.createElement('canvas');
       canvas.width = Math.round(width * scale);
       canvas.height = Math.round(canvasHeight * scale);
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext('2d', { alpha: false });
+      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--paper');
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.scale(scale, scale);
       ctx.drawImage(img, 0, 0, width, canvasHeight);
-      resolve(canvas);
+      resolve(prepareFoldSurface(canvas));
     };
     img.onerror = () => reject(new Error('page-turn rasterization failed'));
     img.src = dataUrl;
@@ -1110,23 +1130,38 @@ function hidePageTurnSpineShadow(pageFlip) {
 
 // StPageFlip ticks even while hidden. Keep its animation clock running but
 // paint only changed folds, and isolate the portrait clip it adds each frame.
-function installPageTurnRendering(pageFlip) {
+function installPageTurnRendering(pageFlip, shadow) {
+  const layers = createFoldLayers(shadow, pageFlip);
   const renderer = pageFlip.getRender();
   const context = renderer.getContext();
   const paint = renderer.drawFrame.bind(renderer);
   let dirty = false;
+  let advance = null;
   function paintNow() {
     dirty = false;
+    const calc = pageFlip.getFlipController().getCalculation();
+    if (calc && renderer.flippingPage) {
+      layers.update(calc);
+      return;
+    }
+    layers.hide();
     context.save();
     try { paint(); }
     finally { context.restore(); }
   }
   renderer.drawFrame = () => {
+    if (advance && !advance()) advance = null;
     if (!dirty && !renderer.animation) return;
     paintNow();
-    dirty = Boolean(renderer.animation); // one final frame after onAnimateEnd
+    dirty = Boolean(renderer.animation || advance); // one final frame after onAnimateEnd
   };
-  return { paintNow, requestPaint() { dirty = true; } };
+  return {
+    paintNow, layers,
+    requestPaint(step = null) {
+      advance = step;
+      dirty = true;
+    }
+  };
 }
 
 // StPageFlip creates one ImagePage per URL. Give it a tiny local placeholder,
@@ -1145,38 +1180,9 @@ function installPageTurnPaper(pageFlip, rasters) {
     page.image.onload = null;
     page.image = rasters[index];
     page.isLoad = true;
-    const drawFront = page.draw.bind(page);
     page.pageTurnBacksideActive = false;
     page.pageTurnBacksideStyle = { mirrored: true, opacity: .24, paperColor };
     page.pageTurnBacksideDrawCount = 0;
-    page.draw = (...args) => {
-      if (!page.pageTurnBacksideActive) {
-        drawFront(...args);
-        return;
-      }
-      const drawImage = context.drawImage;
-      context.drawImage = (image, x, y, width, height) => {
-        if (image !== page.image) return drawImage.call(context, image, x, y, width, height);
-        page.pageTurnBacksideDrawCount++;
-        context.save();
-        context.fillStyle = paperColor;
-        context.fillRect(x, y, width, height);
-        const paperShade = context.createLinearGradient(x, 0, x + width, 0);
-        paperShade.addColorStop(0, 'rgba(70,68,61,.035)');
-        paperShade.addColorStop(.14, 'rgba(70,68,61,0)');
-        paperShade.addColorStop(.86, 'rgba(70,68,61,0)');
-        paperShade.addColorStop(1, 'rgba(70,68,61,.025)');
-        context.fillStyle = paperShade;
-        context.fillRect(x, y, width, height);
-        context.globalAlpha = .24;
-        context.translate(x + width, y);
-        context.scale(-1, 1);
-        drawImage.call(context, image, 0, 0, width, height);
-        context.restore();
-      };
-      try { drawFront(...args); }
-      finally { context.drawImage = drawImage; }
-    };
   });
 }
 
@@ -1258,7 +1264,7 @@ function createPageTurnEngine(oldRect, viewportTop, turnHeight, startPage, raste
     rendering.paintNow();
   });
   pageFlip.loadFromImages(rasters.map(() => emptyPageURL));
-  const rendering = installPageTurnRendering(pageFlip);
+  const rendering = installPageTurnRendering(pageFlip, shadow);
   hidePageTurnSpineShadow(pageFlip);
   installPageTurnPaper(pageFlip, rasters);
   fixPageTurnCanvasDpr(pageFlip);
@@ -1515,6 +1521,8 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
   const viewportTop = Number.parseFloat(engine.host.style.top) || 0;
   const startY = Math.max(2, Math.min(engine.height - 2, (touchY ?? viewportTop + engine.height * .35) - viewportTop));
   const startPoint = { x: direction > 0 ? engine.width - 2 : 2, y: startY };
+  const bottom = startY >= engine.height / 2;
+  const lift = Math.min(engine.width * .38, bottom ? engine.height - startY : startY);
 
   const commitLivePage = () => {
     if (liveCommitted || aborted || settled) return;
@@ -1530,6 +1538,7 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
     settled = true;
     cancelAnimationFrame(cleanupFrame);
     clearPageTurnBackside(engine);
+    engine.rendering.layers.hide();
     engine.host.style.visibility = 'hidden';
     document.body.classList.remove('page-turn-active');
     engine.controller = null;
@@ -1556,21 +1565,53 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
     waitForLivePagePaint();
   };
 
-  const setProgress = value => {
-    progress = Math.max(0, Math.min(1, value));
-    if (!userTouchStarted) {
-      if (direction > 0) showPageTurnBackside(engine);
-      engine.pageFlip.startUserTouch(startPoint);
-      engine.pageFlip.userMove({ x: direction > 0 ? engine.width - 10 : 10, y: startY }, true);
-      engine.host.dataset.pageTurnFace = direction > 0 ? 'back' : 'front';
-      userTouchStarted = true;
-    }
+  let displayed = 0;
+  let remaining = 0;
+  let lastDelta = 0;
+  const moveSheet = fraction => {
+    // The touch height selects a corner, not its initial displacement.
+    // Ease the curl in from the edge and flatten the page near the end.
+    displayed = fraction;
+    const curl = lift * Math.sin(Math.PI * fraction);
     lastPoint = {
-      x: direction > 0 ? engine.width * (1 - progress * 2) : engine.width * progress * 2,
-      y: startY
+      x: direction > 0 ? engine.width * (1 - fraction * 2) : engine.width * fraction,
+      y: bottom ? engine.height - curl : curl
     };
     engine.pageFlip.userMove(lastPoint, true);
-    engine.rendering.requestPaint();
+  };
+  const advanceDrag = () => {
+    moveSheet(displayed + (progress - displayed) / remaining);
+    return --remaining > 0;
+  };
+  const setProgress = (value, interval = 0) => {
+    const target = Math.max(0, Math.min(1, value));
+    const delta = target - progress;
+    if (!userTouchStarted) {
+      engine.rendering.layers.begin(direction, engine.currentIndex);
+      if (direction > 0) showPageTurnBackside(engine);
+      engine.pageFlip.startUserTouch(startPoint);
+      engine.pageFlip.userMove({
+        x: direction > 0 ? engine.width - 10 : 10,
+        y: bottom ? engine.height - 1 : 1
+      }, true);
+      engine.host.dataset.pageTurnFace = direction > 0 ? 'back' : 'front';
+      userTouchStarted = true;
+    } else if (!delta) return;
+    progress = target;
+    // Native pans can deliver one coordinate every two or three refreshes.
+    // Interpolate small steps only, never predict beyond the most recent
+    // finger position or buffer a reversal, a flick or a button animation.
+    const smallStep = delta * lastDelta > 0 && Math.abs(target - displayed) * engine.width < 18;
+    // Keep one refresh of overlap to absorb jitter in the next event.
+    remaining = smallStep && interval > 0
+      ? Math.min(5, 1 + Math.round(interval / displayMotionProfile.frameMs))
+      : 1;
+    if (remaining > 1) engine.rendering.requestPaint(advanceDrag);
+    else {
+      moveSheet(target);
+      engine.rendering.requestPaint();
+    }
+    lastDelta = delta;
     engine.host.dataset.pageTurnProgress = progress.toFixed(3);
   };
 
@@ -1603,6 +1644,7 @@ function createPageTurnController(engine, targetDate, direction, touchY = null) 
     },
     settle(commit) {
       if (!userTouchStarted) return cleanup();
+      engine.rendering.requestPaint(); // discard any intermediate drag steps
       // stopMove() chooses by position only. Use the same animation with
       // our velocity-based destination, starting exactly at the held fold.
       const flip = engine.pageFlip.getFlipController();
@@ -1865,7 +1907,7 @@ app.addEventListener('touchmove', event => {
     if (gesture.turn) {
       const travel = gesture.turn.direction > 0 ? -deltaX : deltaX;
       const turnDistance = Math.min(innerWidth, 780) * .86;
-      gesture.turn.setProgress(travel / turnDistance);
+      gesture.turn.setProgress(travel / turnDistance, elapsed);
     }
   }
 }, swipeListenerOptions);
