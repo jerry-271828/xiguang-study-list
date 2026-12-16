@@ -836,6 +836,67 @@ test('native horizontal dragging stays inside the day view in both directions', 
   }
 });
 
+test('the fold follows native scrolling through missing touchmoves and reversals', async ({ page, context }) => {
+  const client = await context.newCDPSession(page);
+  await page.evaluate(() => {
+    // Let Chromium keep panning while withholding all but the first
+    // touchmove from the app, as during a long gap on a mobile browser.
+    let first;
+    window.addEventListener('touchstart', () => { first = true; }, { capture: true, passive: true });
+    window.addEventListener('touchmove', event => {
+      if (!first) event.stopImmediatePropagation();
+      first = false;
+    }, { capture: true, passive: true });
+  });
+  for (const direction of [1, -1]) {
+    await page.waitForFunction(() => window.__study.isPageTurnReady() && scrollX === innerWidth);
+    const start = direction > 0 ? 325 : 65;
+    const move = (type, distance) => client.send('Input.dispatchTouchEvent', {
+      type, touchPoints: [{ x: start - direction * distance, y: 275 }]
+    });
+    await move('touchStart', 0);
+    await move('touchMove', 18);
+    await expect(page.locator('.page-turn-host')).toBeVisible();
+    const poses = [];
+    for (const distance of [62, 91, 138, 96, 71, 195]) {
+      await move('touchMove', distance);
+      await page.waitForFunction(expected => {
+        const engine = window.__study.getPageTurnEngine();
+        return Math.abs(engine.controller.progress * innerWidth * .86 - expected) < 10;
+      }, distance);
+      poses.push(await page.evaluate(async () => {
+        await new Promise(requestAnimationFrame);
+        const engine = window.__study.getPageTurnEngine();
+        return engine.pageFlip.getUI().getWrapper().getRootNode().querySelector('.fold').style.transform;
+      }));
+    }
+    expect(new Set(poses).size).toBe(poses.length);
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(page.locator('.date-heading strong')).toHaveText(direction > 0 ? '07 / 14' : '07 / 13');
+    await expect(page.locator('.page-turn-host')).toBeHidden();
+  }
+});
+
+test('holding then releasing a short diagonal drag preserves the date and reading position', async ({ page, context }) => {
+  await page.evaluate(() => window.scrollTo(innerWidth, 100));
+  await page.waitForFunction(() => window.__study.isPageTurnReady());
+  const client = await context.newCDPSession(page);
+  for (const x of [330, 306, 245]) {
+    await client.send('Input.dispatchTouchEvent', {
+      type: x === 330 ? 'touchStart' : 'touchMove', touchPoints: [{ x, y: 255 }]
+    });
+  }
+  await expect(page.locator('.page-turn-host')).toBeVisible();
+  // Simulate vertical drift of the document under the fixed sheet.
+  await page.evaluate(() => window.scrollTo(scrollX, 55));
+  await expect.poll(() => page.evaluate(() => scrollY)).toBe(55);
+  await page.waitForTimeout(250);
+  await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await expect(page.locator('.page-turn-host')).toBeHidden();
+  await expect(page.locator('.date-heading strong')).toHaveText('07 / 13');
+  expect(await page.evaluate(() => [scrollX - innerWidth, scrollY])).toEqual([0, 100]);
+});
+
 test('swipes from the middle flip days and vertical drags still scroll', async ({ page, context }) => {
   const client = await context.newCDPSession(page);
   const swipe = async (dx, dy) => {

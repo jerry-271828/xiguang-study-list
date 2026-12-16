@@ -1856,6 +1856,38 @@ let gesture = null;
 const SWIPE_AXIS_THRESHOLD = 8;
 const swipeListenerOptions = { capture: true, passive: false };
 function isInputTarget(target) { return Boolean(target.closest('input, textarea, [contenteditable]')); }
+
+function dragPageTo(x, now, fromPan = false) {
+  if (gesture.busy || currentView !== 'day' || menuOpen) return;
+  if (x === gesture.lastX && gesture.turn) return;
+  const deltaX = x - gesture.x;
+  const elapsed = Math.max(1, now - gesture.lastAt);
+  const instantVelocity = (x - gesture.lastX) / (fromPan ? Math.max(8, elapsed) : elapsed);
+  gesture.velocityX = gesture.velocityX * .58 + instantVelocity * .42;
+  gesture.lastX = x;
+  gesture.lastAt = now;
+  if (!gesture.turn && Math.abs(deltaX) > 12) {
+    gesture.turn = beginGesturePageTurn(deltaX < 0 ? 1 : -1, gesture.y);
+  }
+  if (gesture.turn) {
+    const travel = -gesture.turn.direction * deltaX;
+    // Native scroll positions are already sampled for the current frame.
+    gesture.turn.setProgress(travel / gesture.turnDistance, fromPan ? 0 : elapsed);
+  }
+}
+
+// Once the browser takes over a pan it may throttle touchmove to ~5 Hz.
+// The horizontal track keeps moving between those callbacks. Use its
+// position until release, including when the finger reverses direction.
+function followSwipeTrack() {
+  if (!gesture?.nativePan || gesture.axis !== 'horizontal' || gesture.busy) return;
+  const left = scrollX;
+  if (left === gesture.trackLeft) return;
+  gesture.trackLeft = left;
+  gesture.panAt = performance.now();
+  dragPageTo(gesture.x - (left - gesture.trackStart) - gesture.panInset, gesture.panAt, true);
+}
+
 app.addEventListener('touchstart', event => {
   if (event.touches.length === 2) {
     gesture?.turn?.settle(false);
@@ -1868,6 +1900,11 @@ app.addEventListener('touchstart', event => {
     gesture = {
       pinch: false,
       nativePan: supportsSwipeTrack && currentView === 'day' && !menuOpen,
+      trackStart: scrollX,
+      trackTop: scrollY,
+      trackLeft: scrollX,
+      panAt: -Infinity,
+      turnDistance: Math.min(innerWidth, 780) * .86,
       // Still claim a second swipe during a turn, but don't start a competing flip.
       busy: Boolean(activePageTurn || pendingProgrammaticTurn),
       x: touch.clientX,
@@ -1891,29 +1928,22 @@ app.addEventListener('touchmove', event => {
     const deltaX = touch.clientX - gesture.x;
     const deltaY = touch.clientY - gesture.y;
     const horizontal = Math.abs(deltaX) > Math.abs(deltaY);
-    // Let the browser pan the track while touch coordinates drive the fold.
-    // Cancelling this pan can hand the same swipe to the browser's tab switcher.
     if (!gesture.axis && Math.max(Math.abs(deltaX), Math.abs(deltaY)) >= SWIPE_AXIS_THRESHOLD) {
       gesture.axis = horizontal ? 'horizontal' : 'vertical';
+      if (horizontal && gesture.nativePan) {
+        // The browser consumes a small initial movement before scrolling.
+        // Measure that once, bounded so a large first flick isn't counted twice.
+        const inset = -deltaX - (scrollX - gesture.trackStart);
+        gesture.panInset = Math.max(-16, Math.min(16, inset));
+      }
     }
     if (gesture.axis === 'vertical' || (!gesture.axis && !horizontal)) return;
+    // Cancelling a native pan can hand the swipe to the browser's tab switcher.
     if (!gesture.nativePan && event.cancelable) event.preventDefault();
-    if (gesture.busy || currentView !== 'day' || menuOpen) return;
-
+    // Don't replay delayed touch coordinates over a newer scroll position.
+    // Keep direct touch input for browsers where the track doesn't move.
     const now = performance.now();
-    const elapsed = Math.max(1, now - gesture.lastAt);
-    const instantVelocity = (touch.clientX - gesture.lastX) / elapsed;
-    gesture.velocityX = gesture.velocityX * .58 + instantVelocity * .42;
-    gesture.lastX = touch.clientX;
-    gesture.lastAt = now;
-    if (!gesture.turn && Math.abs(deltaX) > 12) {
-      gesture.turn = beginGesturePageTurn(deltaX < 0 ? 1 : -1, gesture.y);
-    }
-    if (gesture.turn) {
-      const travel = gesture.turn.direction > 0 ? -deltaX : deltaX;
-      const turnDistance = Math.min(innerWidth, 780) * .86;
-      gesture.turn.setProgress(travel / turnDistance, elapsed);
-    }
+    if (now - gesture.panAt > 80) dragPageTo(touch.clientX, now);
   }
 }, swipeListenerOptions);
 
@@ -1925,8 +1955,13 @@ app.addEventListener('touchend', event => {
     if (ratio < .78) changeView(currentView === 'day' ? 'week' : currentView === 'week' ? 'month' : 'month');
     else if (ratio > 1.22) changeView(currentView === 'month' ? 'week' : currentView === 'week' ? 'day' : 'day');
   } else if (!gesture.pinch && gesture.turn) {
-    const directionalVelocity = gesture.turn.direction > 0 ? -gesture.velocityX : gesture.velocityX;
-    const commit = gesture.turn.progress >= .46 || (gesture.turn.progress >= .08 && directionalVelocity > .42);
+    // Account for a final move that didn't make it into a scroll frame.
+    const endX = event.changedTouches[0]?.clientX ?? gesture.lastX;
+    const direction = gesture.turn.direction;
+    const progress = direction * (gesture.x - endX) / gesture.turnDistance;
+    const flick = performance.now() - gesture.lastAt < 100 &&
+      direction * (endX - gesture.lastX) <= SWIPE_AXIS_THRESHOLD && -direction * gesture.velocityX > .42;
+    const commit = progress >= .46 || (progress >= .08 && flick);
     gesture.turn.settle(commit);
   } else if (!gesture.pinch && !gesture.busy && gesture.axis !== 'vertical' && currentView === 'day' && !menuOpen) {
     const touch = event.changedTouches[0];
@@ -1937,14 +1972,24 @@ app.addEventListener('touchend', event => {
       switchDay(deltaX < 0 ? 1 : -1, gesture.y);
     }
   }
-  gesture = null;
-  requestAnimationFrame(centerSwipeTrack);
+  finishGesture();
 }, swipeListenerOptions);
+
+function finishGesture() {
+  const pan = gesture?.nativePan && gesture.turn ? gesture : null;
+  gesture = null;
+  requestAnimationFrame(() => {
+    if (gesture || currentView !== 'day') return;
+    // A diagonal swipe can scroll the live list underneath the fixed fold.
+    // Restore its reading position before the fold uncovers it.
+    if (pan) window.scrollTo({ left: document.documentElement.clientWidth, top: pan.trackTop, behavior: 'instant' });
+    else centerSwipeTrack();
+  });
+}
 
 function cancelGesture() {
   gesture?.turn?.settle(false);
-  gesture = null;
-  requestAnimationFrame(centerSwipeTrack);
+  finishGesture();
 }
 app.addEventListener('touchcancel', cancelGesture, { capture: true });
 document.addEventListener('visibilitychange', () => {
@@ -1971,6 +2016,7 @@ window.addEventListener('keydown', event => {
 window.addEventListener('beforeunload', () => localStorage.setItem(STORE_KEY, JSON.stringify(data)));
 let lastScrollY = scrollY;
 window.addEventListener('scroll', () => {
+  followSwipeTrack();
   if (scrollY === lastScrollY) return;
   lastScrollY = scrollY;
   invalidatePageTurnEngine(120);
