@@ -165,6 +165,9 @@ function nextWeekday(after, weekday) {
 window.__study = { data, allDates, computeStats };
 
 const app = document.querySelector('#app');
+const swipeViewport = document.querySelector('.swipe-viewport');
+const supportsSwipeTrack = navigator.maxTouchPoints > 0 &&
+  CSS.supports('position', 'sticky') && CSS.supports('scroll-snap-type', 'x mandatory');
 let selectedDate = new Date(START);
 let currentView = 'day';
 let previousView = 'day';
@@ -621,6 +624,7 @@ function render() {
     : currentView === 'favorites' ? favoritesView()
     : currentView === 'wheel' ? wheelView()
     : dayView();
+  swipeViewport.classList.toggle('is-paging', supportsSwipeTrack && currentView === 'day');
   app.innerHTML = `${content}${toolbar()}<div id="toast" class="toast"></div>`;
   pageMotion = '';
   autoGrowTextareas();
@@ -1771,6 +1775,7 @@ app.addEventListener('touchstart', event => {
     const touch = event.touches[0];
     gesture = {
       pinch: false,
+      nativePan: supportsSwipeTrack && currentView === 'day' && !menuOpen,
       // Still claim a second swipe during a turn, but don't start a competing flip.
       busy: Boolean(activePageTurn || pendingProgrammaticTurn),
       x: touch.clientX,
@@ -1794,13 +1799,13 @@ app.addEventListener('touchmove', event => {
     const deltaX = touch.clientX - gesture.x;
     const deltaY = touch.clientY - gesture.y;
     const horizontal = Math.abs(deltaX) > Math.abs(deltaY);
-    // Some mobile browsers only let us cancel the first move. Claim the
-    // horizontal motion immediately, but keep the dead zone for axis lock.
+    // Let the browser pan the track while touch coordinates drive the fold.
+    // Cancelling this pan can hand the same swipe to the browser's tab switcher.
     if (!gesture.axis && Math.max(Math.abs(deltaX), Math.abs(deltaY)) >= SWIPE_AXIS_THRESHOLD) {
       gesture.axis = horizontal ? 'horizontal' : 'vertical';
     }
     if (gesture.axis === 'vertical' || (!gesture.axis && !horizontal)) return;
-    if (event.cancelable) event.preventDefault();
+    if (!gesture.nativePan && event.cancelable) event.preventDefault();
     if (gesture.busy || currentView !== 'day' || menuOpen) return;
 
     const now = performance.now();

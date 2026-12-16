@@ -65,6 +65,27 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 /* Apply at the root and at clipped rows that can be the nearest scroll container. */
 html, body, #app, .page, .task, .page button { touch-action: pan-y; overscroll-behavior-x: none; }
 .page textarea { overscroll-behavior-x: none; }
+/* Give a touch browser native horizontal travel in both directions. Only the
+   track moves. Its single snap point returns to the middle after each drag. */
+.swipe-viewport.is-paging {
+  overflow-x: auto;
+  overscroll-behavior-x: none;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+}
+.swipe-viewport::-webkit-scrollbar { display: none; }
+.is-paging .swipe-track { position: relative; width: 300%; }
+.is-paging .swipe-track::before {
+  content: '';
+  position: absolute;
+  inset: 0 calc(100% / 3);
+  scroll-snap-align: center;
+  pointer-events: none;
+}
+.is-paging #app { position: sticky; left: 0; width: calc(100% / 3); }
+.is-paging #app, .is-paging .page, .is-paging .task, .is-paging .page button { touch-action: auto; }
+.is-paging .task { overflow: clip; }
+.is-paging textarea, .is-paging input { touch-action: pan-y; }
 .page { width: min(100%, 780px); min-height: 100vh; margin: 0 auto; padding: max(18px, env(safe-area-inset-top)) 22px calc(42px + env(safe-area-inset-bottom)); position: relative; isolation: isolate; background: var(--paper); }
 .page::after { content: ''; position: absolute; inset: 0; z-index: 999; pointer-events: none; }
 /* A second touch must stay on #app when render() replaces the turning page. */

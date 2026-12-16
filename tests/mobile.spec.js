@@ -720,7 +720,16 @@ test('recovers the flip animation after a burst of rapid swipes', async ({ page,
   expect(animated).toBe(true);
 });
 
-test('claims horizontal swipes before browser navigation but preserves vertical scrolling', async ({ page }) => {
+// Exercise the existing JS interception path for engines without a native track.
+async function useSwipeFallback(page) {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'maxTouchPoints', { value: 0 });
+  });
+  await page.reload();
+}
+
+test('fallback claims horizontal swipes but preserves vertical scrolling', async ({ page }) => {
+  await useSwipeFallback(page);
   const result = await page.evaluate(() => {
     const target = document.querySelector('#app');
     const touch = (x, y) => new Touch({ identifier: 1, target, clientX: x, clientY: y });
@@ -756,7 +765,8 @@ test('claims horizontal swipes before browser navigation but preserves vertical 
   expect(result.bodyOverscrollX).toBe('none');
 });
 
-test('claims the first horizontal move over a task, including during an ongoing turn', async ({ page }) => {
+test('fallback claims the first horizontal move over a task, including during an ongoing turn', async ({ page }) => {
+  await useSwipeFallback(page);
   await page.waitForFunction(() => window.__study.isPageTurnReady());
   const result = await page.evaluate(() => {
     const target = document.querySelector('.task-content');
@@ -798,6 +808,32 @@ test('claims the first horizontal move over a task, including during an ongoing 
     vertical: false, verticalDrift: false, editing: false, busy: true, surface: 'app' });
   await expect(page.locator('.date-heading strong')).toHaveText('07 / 14');
   await expect(page.locator('.page-turn-host')).toBeHidden();
+});
+
+test('native horizontal dragging stays inside the day view in both directions', async ({ page, context }) => {
+  const client = await context.newCDPSession(page);
+  const viewport = page.locator('.swipe-viewport');
+  const offset = () => viewport.evaluate(el => el.scrollLeft - el.clientWidth);
+  for (const direction of [-1, 1]) {
+    await page.waitForFunction(() => window.__study.isPageTurnReady() && !document.body.classList.contains('page-turn-active'));
+    await expect.poll(offset).toBe(0);
+    const y = direction < 0 ? 260 : 360;
+    for (let n = 0; n <= 10; n++) {
+      await client.send('Input.dispatchTouchEvent', {
+        type: n ? 'touchMove' : 'touchStart',
+        touchPoints: [{ x: 195 + direction * n * 18, y: y + n * 2 }]
+      });
+    }
+    // A cancelled JS-only swipe can turn a page but cannot pass this check.
+    await expect.poll(async () => -direction * await offset()).toBeGreaterThan(100);
+    expect(await page.evaluate(() => ({
+      left: document.querySelector('#app > .page').getBoundingClientRect().left,
+      scrollX, scrollY, folding: document.body.classList.contains('page-turn-active')
+    }))).toEqual({ left: 0, scrollX: 0, scrollY: 0, folding: true });
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(page.locator('.date-heading strong')).toHaveText(direction < 0 ? '07 / 14' : '07 / 13');
+    await expect.poll(offset).toBe(0);
+  }
 });
 
 test('swipes from the middle flip days and vertical drags still scroll', async ({ page, context }) => {
