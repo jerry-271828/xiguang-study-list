@@ -1884,8 +1884,8 @@ function followSwipeTrack() {
   const left = scrollX;
   if (left === gesture.trackLeft) return;
   gesture.trackLeft = left;
-  gesture.panAt = performance.now();
-  dragPageTo(gesture.x - (left - gesture.trackStart) - gesture.panInset, gesture.panAt, true);
+  gesture.followingTrack = true;
+  dragPageTo(gesture.x - (left - gesture.trackStart) - gesture.panInset, performance.now(), true);
 }
 
 app.addEventListener('touchstart', event => {
@@ -1903,7 +1903,7 @@ app.addEventListener('touchstart', event => {
       trackStart: scrollX,
       trackTop: scrollY,
       trackLeft: scrollX,
-      panAt: -Infinity,
+      followingTrack: false,
       turnDistance: Math.min(innerWidth, 780) * .86,
       // Still claim a second swipe during a turn, but don't start a competing flip.
       busy: Boolean(activePageTurn || pendingProgrammaticTurn),
@@ -1940,10 +1940,10 @@ app.addEventListener('touchmove', event => {
     if (gesture.axis === 'vertical' || (!gesture.axis && !horizontal)) return;
     // Cancelling a native pan can hand the swipe to the browser's tab switcher.
     if (!gesture.nativePan && event.cancelable) event.preventDefault();
-    // Don't replay delayed touch coordinates over a newer scroll position.
-    // Keep direct touch input for browsers where the track doesn't move.
-    const now = performance.now();
-    if (now - gesture.panAt > 80) dragPageTo(touch.clientX, now);
+    // A stationary track means the finger is holding the fold. Switching
+    // back to touch coordinates then would shift it by the pan's initial
+    // offset. Only use direct input until the track first moves.
+    if (!gesture.followingTrack) dragPageTo(touch.clientX, performance.now());
   }
 }, swipeListenerOptions);
 

@@ -877,6 +877,55 @@ test('the fold follows native scrolling through missing touchmoves and reversals
   }
 });
 
+test('a delayed touch sample cannot shift a fold held near either edge', async ({ page }) => {
+  for (const direction of [1, -1]) {
+    await page.waitForFunction(() => window.__study.isPageTurnReady() && scrollX === innerWidth);
+    const result = await page.evaluate(async direction => {
+      const target = document.querySelector('#app');
+      const engine = window.__study.getPageTurnEngine();
+      const root = engine.pageFlip.getUI().getWrapper().getRootNode();
+      const start = direction > 0 ? 335 : 55;
+      const send = (type, travel) => {
+        const point = new Touch({ identifier: 1, target, clientX: start - direction * travel, clientY: 112 });
+        target.dispatchEvent(new TouchEvent(type, {
+          bubbles: true, cancelable: true, touches: type === 'touchend' ? [] : [point], changedTouches: [point]
+        }));
+      };
+      const pan = async offset => {
+        const moved = new Promise(resolve => window.addEventListener('scroll', resolve, { once: true }));
+        window.scrollTo(innerWidth + direction * offset, 0);
+        await moved;
+        await new Promise(requestAnimationFrame);
+      };
+      const pose = () => [
+        root.querySelector('.fold').style.transform,
+        root.querySelector('.reveal').style.clipPath,
+        engine.controller.progress
+      ];
+      send('touchstart', 0);
+      send('touchmove', 18);
+      await pan(285);
+      const held = pose();
+      // Touch and native scroll use slightly different initial offsets.
+      // A late touchmove at rest used to move the crease back, then forward.
+      await new Promise(resolve => setTimeout(resolve, 180));
+      send('touchmove', 290);
+      await new Promise(requestAnimationFrame);
+      const late = pose();
+      await pan(284);
+      const resumed = pose();
+      send('touchend', 289);
+      return { held, late, resumed };
+    }, direction);
+    expect(result.held[0]).toContain('rotate(');
+    expect(result.late).toEqual(result.held);
+    expect(result.resumed[0]).not.toBe(result.held[0]);
+    expect(result.resumed[2]).toBeLessThan(result.held[2]);
+    await expect(page.locator('.date-heading strong')).toHaveText(direction > 0 ? '07 / 14' : '07 / 13');
+    await expect(page.locator('.page-turn-host')).toBeHidden();
+  }
+});
+
 test('holding then releasing a short diagonal drag preserves the date and reading position', async ({ page, context }) => {
   await page.evaluate(() => window.scrollTo(innerWidth, 100));
   await page.waitForFunction(() => window.__study.isPageTurnReady());
